@@ -187,31 +187,76 @@ export default function App() {
 
   const syncPlayerToRoom = useCallback((nextRoom, force = false) => {
     const player = playerRef.current;
-    if (!player || !playerReadyRef.current || !nextRoom?.current_video_id) return;
-    const targetTime = Math.max(0, Number(nextRoom.current_time) || 0);
-    const currentVideo = player.getVideoData?.().video_id;
-    if (currentVideo !== nextRoom.current_video_id) {
-      isApplyingRemoteRef.current = true;
-      player.loadVideoById(nextRoom.current_video_id, targetTime);
-      window.setTimeout(() => { isApplyingRemoteRef.current = false; }, 900);
+
+    if (
+      !player ||
+      !playerReadyRef.current ||
+      !nextRoom?.current_video_id
+    ) {
       return;
     }
-    const actualTime = player.getCurrentTime?.() || 0;
-    const drift = Math.abs(actualTime - targetTime);
-    if (force || drift > 2.25) {
-      isApplyingRemoteRef.current = true;
-      player.seekTo(targetTime, true);
-      window.setTimeout(() => { isApplyingRemoteRef.current = false; }, 500);
-    }
-    const state = nextRoom.playback_state;
-    if (state === "playing" && player.getPlayerState?.() !== window.YT.PlayerState.PLAYING) {
-      isApplyingRemoteRef.current = true;
-      player.playVideo();
-      window.setTimeout(() => { isApplyingRemoteRef.current = false; }, 500);
-    } else if (state !== "playing" && player.getPlayerState?.() === window.YT.PlayerState.PLAYING) {
-      isApplyingRemoteRef.current = true;
-      player.pauseVideo();
-      window.setTimeout(() => { isApplyingRemoteRef.current = false; }, 500);
+
+    try {
+      const targetTime = Math.max(
+        0,
+        Number(nextRoom.current_time) || 0
+      );
+
+      const currentVideo =
+        player.getVideoData?.()?.video_id || "";
+
+      if (currentVideo !== nextRoom.current_video_id) {
+        isApplyingRemoteRef.current = true;
+
+        player.loadVideoById(
+          nextRoom.current_video_id,
+          targetTime
+        );
+
+        window.setTimeout(() => {
+          isApplyingRemoteRef.current = false;
+        }, 900);
+
+        return;
+      }
+
+      const actualTime = player.getCurrentTime?.() || 0;
+      const drift = Math.abs(actualTime - targetTime);
+
+      if (force || drift > 2.25) {
+        isApplyingRemoteRef.current = true;
+        player.seekTo(targetTime, true);
+
+        window.setTimeout(() => {
+          isApplyingRemoteRef.current = false;
+        }, 500);
+      }
+
+      const state = nextRoom.playback_state;
+
+      if (
+        state === "playing" &&
+        player.getPlayerState?.() !== window.YT.PlayerState.PLAYING
+      ) {
+        isApplyingRemoteRef.current = true;
+        player.playVideo();
+
+        window.setTimeout(() => {
+          isApplyingRemoteRef.current = false;
+        }, 500);
+      } else if (
+        state !== "playing" &&
+        player.getPlayerState?.() === window.YT.PlayerState.PLAYING
+      ) {
+        isApplyingRemoteRef.current = true;
+        player.pauseVideo();
+
+        window.setTimeout(() => {
+          isApplyingRemoteRef.current = false;
+        }, 500);
+      }
+    } catch (error) {
+      console.error("Playback synchronization error:", error);
     }
   }, []);
 
