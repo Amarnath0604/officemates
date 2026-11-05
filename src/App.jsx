@@ -17,7 +17,7 @@ const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
 const YOUTUBE_KEY = import.meta.env.VITE_YOUTUBE_API_KEY;
 const supabase = SUPABASE_URL && SUPABASE_KEY ? createClient(SUPABASE_URL, SUPABASE_KEY) : null;
-const AVATARS = ["🎧", "🐱", "🐼", "🦊", "🐸", "🐻", "🐯", "🐰", "🦄", "🐙", "🐧", "🐨"];
+const AVATARS = ["🎧", "🐱", "🐼", "🦊", "🐸", "🐻", "🐯", "🐰", "🦄", "🐙"];
 const roomCode = () => Math.random().toString(36).slice(2, 8).toUpperCase();
 const videoIdFromUrl = (value) => {
   try {
@@ -187,7 +187,7 @@ export default function App() {
 
   const syncPlayerToRoom = useCallback((nextRoom, force = false) => {
     const player = playerRef.current;
-    if (!player || !playerReadyRef.current || !nextRoom?.current_video_id || isHost) return;
+    if (!player || !playerReadyRef.current || !nextRoom?.current_video_id) return;
     const targetTime = Math.max(0, Number(nextRoom.current_time) || 0);
     const currentVideo = player.getVideoData?.().video_id;
     if (currentVideo !== nextRoom.current_video_id) {
@@ -213,7 +213,7 @@ export default function App() {
       player.pauseVideo();
       window.setTimeout(() => { isApplyingRemoteRef.current = false; }, 500);
     }
-  }, [isHost]);
+  }, []);
 
   useEffect(() => {
     if (room && playerReady) syncPlayerToRoom(room, true);
@@ -239,18 +239,9 @@ export default function App() {
           if (isApplyingRemoteRef.current || !roomRef.current) return;
           if (event.data === window.YT.PlayerState.PLAYING) {
             setDuration(event.target.getDuration?.() || 0);
-            if (isHost) {
-              await supabase.from("rooms").update({
-                playback_state: "playing", current_time: event.target.getCurrentTime?.() || 0, updated_at: new Date().toISOString()
-              }).eq("id", roomId);
-            }
+
           }
-          if (event.data === window.YT.PlayerState.PAUSED && isHost) {
-            await supabase.from("rooms").update({
-              playback_state: "paused", current_time: event.target.getCurrentTime?.() || 0, updated_at: new Date().toISOString()
-            }).eq("id", roomId);
-          }
-          if (event.data === window.YT.PlayerState.ENDED && isHost) playNext();
+          if (event.data === window.YT.PlayerState.ENDED) playNext(roomRef.current?.current_video_id);
         }
       }
     });
@@ -287,9 +278,10 @@ export default function App() {
       const time = player.getCurrentTime?.() || 0;
       setCurrentTime(time);
       setDuration(player.getDuration?.() || 0);
+      // Checkpoint only the position. Playback state is written immediately by
+      // whichever member presses Play/Pause, avoiding stale host state overwrites.
       await supabase.from("rooms").update({
         current_time: time,
-        playback_state: state === window.YT.PlayerState.PLAYING ? "playing" : "paused",
         updated_at: new Date().toISOString()
       }).eq("id", roomId);
     }, 5000);
@@ -303,10 +295,10 @@ export default function App() {
       if (!player || !playerReadyRef.current) return;
       setCurrentTime(player.getCurrentTime?.() || 0);
       setDuration(player.getDuration?.() || 0);
-      if (!isHost && roomRef.current) syncPlayerToRoom(roomRef.current);
+      if (roomRef.current) syncPlayerToRoom(roomRef.current);
     }, 1000);
     return () => window.clearInterval(progressRef.current);
-  }, [roomReady, isHost, syncPlayerToRoom]);
+  }, [roomReady, syncPlayerToRoom]);
 
   const searchYouTube = async (event) => {
     event?.preventDefault();
@@ -338,7 +330,12 @@ export default function App() {
       thumbnail: video.thumbnail || `https://i.ytimg.com/vi/${video.video_id}/mqdefault.jpg`,
       added_by: name, added_by_user_id: myUserId, position: nextPosition
     });
-    if (error) flash(error.message); else flash("Added to the shared queue");
+    if (error) flash(error.message);
+    else {
+      flash("Added to the shared queue");
+      // If the room is idle, the first queued song starts automatically.
+      if (!roomRef.current?.current_video_id) await playNext(null);
+    }
     setAddingId("");
   };
 
@@ -359,40 +356,42 @@ export default function App() {
     setPasteUrl(""); setShowAddLink(false);
   };
 
-  const playNext = async () => {
-    if (!isHost || !supabase || !roomId) return;
-    const next = queue[0];
-    if (!next) {
-      await supabase.from("rooms").update({ current_video_id: null, current_video_title: null, playback_state: "paused", current_time: 0, updated_at: new Date().toISOString() }).eq("id", roomId);
-      flash("Queue finished");
-      return;
-    }
-    const { error } = await supabase.from("rooms").update({
-      current_video_id: next.video_id, current_video_title: next.title,
-      playback_state: "playing", current_time: 0, updated_at: new Date().toISOString()
-    }).eq("id", roomId);
-    if (!error) await supabase.from("queue_items").delete().eq("id", next.id);
-    else flash(error.message);
+  const playNext = async (expectedVideoId = roomRef.current?.current_video_id) => {
+    if (!supabase || !roomId) return;
+    // The database function locks the room row, so simultaneous ENDED events
+    // from several members can only advance the queue once.
+    const { data, error } = await supabase.rpc("advance_room_queue", {
+      target_room: roomId,
+      expected_video: expectedVideoId
+    });
+    if (error) flash(error.message);
+    else if (data?.advanced && !data?.video_id) flash("Queue finished");
   };
 
-  const hostControl = async (action, time) => {
-    if (!isHost || !playerRef.current) return;
-    if (action === "play") playerRef.current.playVideo();
-    if (action === "pause") playerRef.current.pauseVideo();
+  const roomControl = async (action, time) => {
+    if (!playerRef.current || !supabase) return;
+    const player = playerRef.current;
+    if (action === "play") {
+      player.playVideo();
+      await supabase.from("rooms").update({ playback_state: "playing", current_time: player.getCurrentTime?.() || 0, updated_at: new Date().toISOString() }).eq("id", roomId);
+    }
+    if (action === "pause") {
+      player.pauseVideo();
+      await supabase.from("rooms").update({ playback_state: "paused", current_time: player.getCurrentTime?.() || 0, updated_at: new Date().toISOString() }).eq("id", roomId);
+    }
     if (action === "seek") {
-      playerRef.current.seekTo(time, true);
+      player.seekTo(time, true);
       await supabase.from("rooms").update({ current_time: time, updated_at: new Date().toISOString() }).eq("id", roomId);
     }
   };
 
   const removeQueueItem = async (item) => {
-    if (!(isHost || item.added_by_user_id === myUserId)) return;
     const { error } = await supabase.from("queue_items").delete().eq("id", item.id);
     if (error) flash(error.message);
   };
 
   const reorderQueue = async (targetId) => {
-    if (!isHost || !draggedId || draggedId === targetId) return;
+    if (!draggedId || draggedId === targetId) return;
     const next = [...queue];
     const from = next.findIndex((item) => item.id === draggedId);
     const to = next.findIndex((item) => item.id === targetId);
@@ -402,7 +401,8 @@ export default function App() {
     setQueue(next);
     setDraggedId("");
     for (let index = 0; index < next.length; index++) {
-      await supabase.from("queue_items").update({ position: index + 1 }).eq("id", next[index].id);
+      const { error } = await supabase.from("queue_items").update({ position: index + 1 }).eq("id", next[index].id);
+      if (error) { flash(error.message); await loadRoomData(); break; }
     }
   };
 
@@ -443,7 +443,7 @@ export default function App() {
           <button className="secondary-btn" onClick={() => joinOrCreateRoom(true)}>Create a new room</button>
           <div className="landing-foot"><span><Users size={14} /> Up to your crew</span><span><Youtube size={14} /> Powered by YouTube</span></div>
         </section>
-        <p className="fine-print">Guest sign-in · Shared queue · Host-controlled playback</p>
+        <p className="fine-print">Guest sign-in · Shared queue · Everyone controls playback</p>
       </main>
     );
   }
@@ -462,8 +462,8 @@ export default function App() {
       <div className="workspace">
         <section className="main-column">
           <div className="now-playing-head">
-            <div><div className="section-kicker"><span className="live-dot" /> NOW PLAYING</div><h1>{currentTitle}</h1><p>{isHost ? "You're the host — your playback controls sync the room." : "The host controls playback. You can add songs to the shared queue."}</p></div>
-            <div className="host-chip">{isHost ? <><Crown size={14}/> HOST</> : <><Users size={14}/> LISTENER</>}</div>
+            <div><div className="section-kicker"><span className="live-dot" /> NOW PLAYING</div><h1>{currentTitle}</h1><p>Everyone in this room can control playback and the shared queue.</p></div>
+            <div className="host-chip">{isHost ? <><Crown size={14}/> HOST</> : <><Users size={14}/> MEMBER</>}</div>
           </div>
           <div className="player-frame">
             <div id="youtube-player" />
@@ -473,14 +473,14 @@ export default function App() {
           <div className="player-toolbar">
             <div className="track-state"><span className={isPlaying ? "equalizer active" : "equalizer"}><i/><i/><i/><i/></span><span>{isPlaying ? "Playing for everyone" : "Paused for everyone"}</span></div>
             <div className="transport">
-              <button title="Play" disabled={!isHost || !room?.current_video_id} onClick={() => hostControl("play")}><Play size={17} fill="currentColor" /></button>
-              <button title="Pause" disabled={!isHost || !room?.current_video_id} onClick={() => hostControl("pause")}><Pause size={17} fill="currentColor" /></button>
-              <button className="next-btn" title="Play next" disabled={!isHost} onClick={playNext}><SkipForward size={17} fill="currentColor" /></button>
+              <button title="Play" disabled={!room?.current_video_id} onClick={() => roomControl("play")}><Play size={17} fill="currentColor" /></button>
+              <button title="Pause" disabled={!room?.current_video_id} onClick={() => roomControl("pause")}><Pause size={17} fill="currentColor" /></button>
+              <button className="next-btn" title="Play next" disabled={!queue.length && !room?.current_video_id} onClick={() => playNext(room?.current_video_id)}><SkipForward size={17} fill="currentColor" /></button>
             </div>
           </div>
           <div className="timeline">
             <span>{formatTime(currentTime)}</span>
-            <input aria-label="Playback position" type="range" min="0" max={Math.max(1, duration)} value={Math.min(currentTime, duration || 0)} disabled={!isHost || !duration} onChange={(e) => setCurrentTime(Number(e.target.value))} onMouseUp={(e) => hostControl("seek", Number(e.currentTarget.value))} onTouchEnd={(e) => hostControl("seek", Number(e.currentTarget.value))}/>
+            <input aria-label="Playback position" type="range" min="0" max={Math.max(1, duration)} value={Math.min(currentTime, duration || 0)} disabled={!duration} onChange={(e) => setCurrentTime(Number(e.target.value))} onMouseUp={(e) => roomControl("seek", Number(e.currentTarget.value))} onTouchEnd={(e) => roomControl("seek", Number(e.currentTarget.value))}/>
             <span>{formatTime(duration)}</span>
           </div>
 
@@ -518,7 +518,7 @@ export default function App() {
           </section>
 
           <aside className="queue-panel">
-            <div className="queue-header"><div><div className="section-kicker">THE ROOM PLAYLIST</div><h2><ListMusic size={20}/> Up next <span>{queue.length}</span></h2></div><div className="queue-note">{isHost ? "Drag to reorder" : "Anyone can add"}</div></div>
+            <div className="queue-header"><div><div className="section-kicker">THE ROOM PLAYLIST</div><h2><ListMusic size={20}/> Up next <span>{queue.length}</span></h2></div><div className="queue-note">Everyone can edit</div></div>
             <div className="current-card">
               <div className="current-thumb">{room?.current_video_id ? <img src={`https://i.ytimg.com/vi/${room.current_video_id}/mqdefault.jpg`} alt="" /> : <Music2 size={25}/>}<span className="current-tag">NOW</span></div>
               <div className="current-meta"><b>{currentTitle}</b><span>{room?.current_video_id ? (isPlaying ? "Playing in this room" : "Paused") : "Waiting for the first song"}</span></div>
@@ -526,15 +526,15 @@ export default function App() {
             <div className="queue-list">
               {queue.length === 0 ? <div className="queue-empty"><div className="queue-empty-icon"><Music2 size={22}/></div><b>The queue is wide open</b><p>Search YouTube and add a song. Your friends can add theirs too.</p></div> :
                 queue.map((item, index) => <div className={`queue-item ${draggedId === item.id ? "dragging" : ""}`} key={item.id}
-                  draggable={isHost} onDragStart={() => setDraggedId(item.id)} onDragOver={(e) => e.preventDefault()} onDrop={() => reorderQueue(item.id)} onDragEnd={() => setDraggedId("")}>
-                  {isHost ? <GripVertical size={14} className="drag-handle"/> : <span className="queue-index">{String(index + 1).padStart(2, "0")}</span>}
+                  draggable={true} onDragStart={() => setDraggedId(item.id)} onDragOver={(e) => e.preventDefault()} onDrop={() => reorderQueue(item.id)} onDragEnd={() => setDraggedId("")}>
+                  <GripVertical size={14} className="drag-handle"/>
                   <img src={item.thumbnail || `https://i.ytimg.com/vi/${item.video_id}/default.jpg`} alt="" />
                   <div className="queue-item-meta"><b>{item.title}</b><span>Added by {item.added_by || "a friend"}</span></div>
-                  {(isHost || item.added_by_user_id === myUserId) && <button className="remove-btn" title="Remove from queue" onClick={() => removeQueueItem(item)}><X size={16}/></button>}
+                  <button className="remove-btn" title="Remove from queue" onClick={() => removeQueueItem(item)}><X size={16}/></button>
                 </div>)
               }
             </div>
-            <div className="queue-footer"><ShieldCheck size={15}/><span>{isHost ? "You're the DJ. Everyone can add; you manage the queue." : "You can add songs. The host manages playback and order."}</span></div>
+            <div className="queue-footer"><ShieldCheck size={15}/><span>Everyone can add, remove, reorder, and control playback.</span></div>
           </aside>
         </aside>
       </div>
