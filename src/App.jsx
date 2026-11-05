@@ -197,63 +197,76 @@ export default function App() {
     }
 
     try {
-      const targetTime = Math.max(
+      const checkpointTime = Math.max(
         0,
         Number(nextRoom.current_time) || 0
       );
 
-      const currentVideo =
-        player.getVideoData?.()?.video_id || "";
+      // Supabase stores periodic checkpoints, not a continuously moving clock.
+      // Advance the checkpoint by its age so clients do not seek backwards
+      // to the same old timestamp on every synchronization tick.
+      const checkpointTimestamp = Date.parse(nextRoom.updated_at || "");
+      const elapsed = Number.isFinite(checkpointTimestamp)
+        ? Math.max(0, (Date.now() - checkpointTimestamp) / 1000)
+        : 0;
+      const targetTime = checkpointTime + (
+        nextRoom.playback_state === "playing" ? elapsed : 0
+      );
+
+      const currentVideo = player.getVideoData?.()?.video_id || "";
 
       if (currentVideo !== nextRoom.current_video_id) {
-        isApplyingRemoteRef.current = true;
+        if (lastLoadedVideoRef.current !== nextRoom.current_video_id) {
+          lastLoadedVideoRef.current = nextRoom.current_video_id;
+          isApplyingRemoteRef.current = true;
 
-        player.loadVideoById(
-          nextRoom.current_video_id,
-          targetTime
-        );
+          player.loadVideoById(nextRoom.current_video_id, targetTime);
 
-        window.setTimeout(() => {
-          isApplyingRemoteRef.current = false;
-        }, 900);
-
+          window.setTimeout(() => {
+            isApplyingRemoteRef.current = false;
+          }, 1500);
+        }
         return;
       }
+
+      lastLoadedVideoRef.current = nextRoom.current_video_id;
 
       const actualTime = player.getCurrentTime?.() || 0;
       const drift = Math.abs(actualTime - targetTime);
 
-      if (force || drift > 2.25) {
+      if (force || drift > 3) {
         isApplyingRemoteRef.current = true;
         player.seekTo(targetTime, true);
 
         window.setTimeout(() => {
           isApplyingRemoteRef.current = false;
-        }, 500);
+        }, 700);
       }
 
       const state = nextRoom.playback_state;
+      const playerState = player.getPlayerState?.();
 
       if (
         state === "playing" &&
-        player.getPlayerState?.() !== window.YT.PlayerState.PLAYING
+        playerState !== window.YT.PlayerState.PLAYING &&
+        playerState !== window.YT.PlayerState.BUFFERING
       ) {
         isApplyingRemoteRef.current = true;
         player.playVideo();
 
         window.setTimeout(() => {
           isApplyingRemoteRef.current = false;
-        }, 500);
+        }, 700);
       } else if (
         state !== "playing" &&
-        player.getPlayerState?.() === window.YT.PlayerState.PLAYING
+        playerState === window.YT.PlayerState.PLAYING
       ) {
         isApplyingRemoteRef.current = true;
         player.pauseVideo();
 
         window.setTimeout(() => {
           isApplyingRemoteRef.current = false;
-        }, 500);
+        }, 700);
       }
     } catch (error) {
       console.error("Playback synchronization error:", error);
@@ -271,14 +284,9 @@ export default function App() {
       videoId: roomRef.current?.current_video_id || undefined,
       playerVars: { autoplay: 0, controls: 0, rel: 0, modestbranding: 1, playsinline: 1, disablekb: 1 },
       events: {
-        onReady: (event) => {
+        onReady: () => {
           playerReadyRef.current = true;
           setPlayerReady(true);
-          const currentRoom = roomRef.current;
-          if (currentRoom?.current_video_id) {
-            event.target.loadVideoById(currentRoom.current_video_id, Number(currentRoom.current_time) || 0);
-            if (currentRoom.playback_state !== "playing") event.target.pauseVideo();
-          }
         },
         onStateChange: async (event) => {
           if (isApplyingRemoteRef.current || !roomRef.current) return;
@@ -305,13 +313,6 @@ export default function App() {
     window.onYouTubeIframeAPIReady = () => { previous?.(); createPlayer(); };
     return () => { window.onYouTubeIframeAPIReady = previous || null; };
   }, [roomReady]);
-
-  useEffect(() => {
-    if (!room?.current_video_id || !playerReady || !playerRef.current) return;
-    if (lastLoadedVideoRef.current === room.current_video_id) return;
-    lastLoadedVideoRef.current = room.current_video_id;
-    if (isHost) playerRef.current.loadVideoById(room.current_video_id, Number(room.current_time) || 0);
-  }, [room?.current_video_id, playerReady, isHost]);
 
   // Host periodically publishes a playback checkpoint; guests correct drift against it.
   useEffect(() => {
