@@ -53,11 +53,19 @@ export default function App() {
   const [results, setResults] = useState([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState("");
+  const [suggestions, setSuggestions] = useState([]);
+  const [loadingSuggestions, setLoadingSuggestions] = useState(false);
+  const [suggestionError, setSuggestionError] = useState("");
   const [addingId, setAddingId] = useState("");
   const [pasteUrl, setPasteUrl] = useState("");
   const [showAddLink, setShowAddLink] = useState(false);
   const [notice, setNotice] = useState("");
   const [draggedId, setDraggedId] = useState("");
+  const [chatMessages, setChatMessages] = useState([]);
+  const [chatDraft, setChatDraft] = useState("");
+  const [chatSending, setChatSending] = useState(false);
+  const [chatError, setChatError] = useState("");
+  const chatEndRef = useRef(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [playerReady, setPlayerReady] = useState(false);
@@ -129,6 +137,19 @@ export default function App() {
           }
         }
       }
+      // Remove members from abandoned sessions before a new join.
+      // If they were the final members, the database trigger
+      // automatically deletes that room's old chat messages.
+      const { error: staleMemberError } = await supabase
+        .from("room_members")
+        .delete()
+        .eq("room_id", code)
+        .lt(
+          "last_seen_at",
+          new Date(Date.now() - 75000).toISOString()
+        );
+
+      if (staleMemberError) throw staleMemberError;
       const { error: memberError } = await supabase.from("room_members").upsert({
         room_id: code, user_id: user.id, display_name: displayName, avatar: avatarDraft, last_seen_at: new Date().toISOString()
       }, { onConflict: "room_id,user_id" });
@@ -159,6 +180,26 @@ export default function App() {
     if (memberData) setMembers(memberData);
   }, [roomId]);
 
+  const loadChatMessages = useCallback(async () => {
+    if (!supabase || !roomId) return;
+
+    const { data, error } = await supabase
+      .from("room_messages")
+      .select("*")
+      .eq("room_id", roomId)
+      .order("created_at", { ascending: true })
+      .limit(100);
+
+    if (error) {
+      console.error("Chat loading error:", error);
+      setChatError("Unable to load chat messages.");
+      return;
+    }
+
+    setChatMessages(data || []);
+    setChatError("");
+  }, [roomId]);
+
   useEffect(() => {
     if (!roomReady || !supabase) return;
     loadRoomData();
@@ -168,6 +209,7 @@ export default function App() {
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "queue_items", filter: `room_id=eq.${roomId}` }, loadRoomData)
       .on("postgres_changes", { event: "*", schema: "public", table: "room_members", filter: `room_id=eq.${roomId}` }, loadRoomData)
+      .on("postgres_changes", { event: "*", schema: "public", table: "room_messages", filter: `room_id=eq.${roomId}` }, loadChatMessages)
       .subscribe();
     channelRef.current = channel;
 
@@ -175,6 +217,7 @@ export default function App() {
       await supabase.from("room_members").update({ last_seen_at: new Date().toISOString() })
         .eq("room_id", roomId).eq("user_id", myUserId);
       loadRoomData();
+      loadChatMessages();
     };
     heartbeatRef.current = window.setInterval(heartbeat, 20000);
 
@@ -183,7 +226,7 @@ export default function App() {
       channelRef.current = null;
       window.clearInterval(heartbeatRef.current);
     };
-  }, [roomReady, roomId, myUserId, loadRoomData]);
+  }, [roomReady, roomId, myUserId, loadRoomData, loadChatMessages]);
 
   const syncPlayerToRoom = useCallback((nextRoom, force = false) => {
     const player = playerRef.current;
@@ -365,6 +408,84 @@ export default function App() {
     finally { setSearching(false); }
   };
 
+  const loadSongSuggestions = async () => {
+    if (!room?.current_video_id) {
+      setSuggestionError("Play a song first to discover similar music.");
+      return;
+    }
+
+    if (!YOUTUBE_KEY) {
+      setSuggestionError("YouTube API key is missing.");
+      return;
+    }
+
+    setLoadingSuggestions(true);
+    setSuggestionError("");
+    setSuggestions([]);
+
+    try {
+      const currentTitle =
+        room.current_video_title || "music";
+
+      const params = new URLSearchParams({
+        part: "snippet",
+        type: "video",
+        maxResults: "12",
+        q: `${currentTitle} similar songs`,
+        videoEmbeddable: "true",
+        key: YOUTUBE_KEY
+      });
+
+      const response = await fetch(
+        `https://www.googleapis.com/youtube/v3/search?${params}`
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.error?.message || "Unable to load song suggestions."
+        );
+      }
+
+      // Exclude the currently playing song and queued songs.
+      const existingIds = new Set([
+        room.current_video_id,
+        ...queue.map((item) => item.video_id)
+      ]);
+
+      const recommended = (data.items || [])
+        .filter((item) => {
+          const id = item.id?.videoId;
+
+          return id && !existingIds.has(id);
+        })
+        .map((item) => ({
+          video_id: item.id.videoId,
+          title: item.snippet.title,
+          channel: item.snippet.channelTitle,
+          thumbnail:
+            item.snippet.thumbnails?.medium?.url ||
+            item.snippet.thumbnails?.default?.url
+        }));
+
+      setSuggestions(recommended);
+
+      if (!recommended.length) {
+        setSuggestionError("No new suggestions found. Try again later.");
+      }
+    } catch (error) {
+      setSuggestionError(error.message);
+    } finally {
+      setLoadingSuggestions(false);
+    }
+  };
+
+  useEffect(() => {
+    setSuggestions([]);
+    setSuggestionError("");
+  }, [room?.current_video_id]);
+
   const addVideo = async (video) => {
     if (!supabase || !roomId) return;
     setAddingId(video.video_id);
@@ -452,6 +573,42 @@ export default function App() {
     }
   };
 
+  const sendChatMessage = async (event) => {
+    event.preventDefault();
+
+    const body = chatDraft.trim();
+
+    if (!body || !roomId || !myUserId || chatSending) return;
+
+    setChatSending(true);
+    setChatError("");
+
+    const { error } = await supabase
+      .from("room_messages")
+      .insert({
+        room_id: roomId,
+        user_id: myUserId,
+        display_name: name,
+        body
+      });
+
+    if (error) {
+      console.error("Chat send error:", error);
+      setChatError("Message could not be sent. Please try again.");
+    } else {
+      setChatDraft("");
+    }
+
+    setChatSending(false);
+  };
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({
+      behavior: "smooth",
+      block: "end"
+    });
+  }, [chatMessages]);
+
   const copyRoomLink = async () => {
     await navigator.clipboard.writeText(shareUrl);
     setCopied(true); window.setTimeout(() => setCopied(false), 1800);
@@ -461,7 +618,14 @@ export default function App() {
     if (supabase && myUserId) await supabase.from("room_members").delete().eq("room_id", roomId).eq("user_id", myUserId);
     if (playerRef.current?.destroy) playerRef.current.destroy();
     playerRef.current = null; playerReadyRef.current = false; setPlayerReady(false);
-    setRoomReady(false); setRoom(null); setQueue([]); setMembers([]); setMyUserId("");
+    setRoomReady(false);
+    setRoom(null);
+    setQueue([]);
+    setMembers([]);
+    setChatMessages([]);
+    setChatDraft("");
+    setChatError("");
+    setMyUserId("");
     history.replaceState({}, "", "/"); setRoomId("");
   };
 
@@ -531,12 +695,90 @@ export default function App() {
           </div>
 
           <section className="search-section">
-            <div className="section-heading"><div><div className="section-kicker">FIND YOUR NEXT TRACK</div><h2>Search YouTube</h2></div><span className="youtube-label"><Youtube size={17} /> YouTube</span></div>
+            <div className="section-heading">
+              <div>
+                <div className="section-kicker">FIND YOUR NEXT TRACK</div>
+                <h2>Search YouTube</h2>
+              </div>
+
+              <div style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "12px"
+              }}>
+                <button
+                  type="button"
+                  className="link-add-toggle"
+                  onClick={loadSongSuggestions}
+                  disabled={loadingSuggestions || !room?.current_video_id}
+                >
+                  {loadingSuggestions ? (
+                    <Loader2 size={16} className="spin" />
+                  ) : (
+                    <Sparkles size={16} />
+                  )}
+
+                  {loadingSuggestions ? "Finding..." : "Suggestions"}
+                </button>
+
+                <span className="youtube-label">
+                  <Youtube size={17} /> YouTube
+                </span>
+              </div>
+            </div>
             <form className="search-form" onSubmit={searchYouTube}>
               <Search size={19} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search songs, artists, videos..." />
               <button type="submit" disabled={searching}>{searching ? <Loader2 className="spin" size={18} /> : "Search"}</button>
             </form>
             {searchError && <p className="search-message">{searchError}</p>}
+            {/* YouTube song suggestions */}
+            {suggestionError && (
+              <p className="search-message">
+                {suggestionError}
+              </p>
+            )}
+
+            {suggestions.length > 0 && (
+              <div className="suggestions-section">
+                <div className="section-kicker">
+                  <Sparkles size={14} />
+                  RECOMMENDED FOR THIS SONG
+                </div>
+
+                <div className="results-list">
+                  {suggestions.map((video) => (
+                    <div
+                      className="video-result"
+                      key={video.video_id}
+                    >
+                      <img
+                        src={video.thumbnail}
+                        alt=""
+                      />
+
+                      <div className="video-meta">
+                        <b>{video.title}</b>
+                        <span>{video.channel}</span>
+                      </div>
+
+                      <button
+                        className="add-btn"
+                        disabled={addingId === video.video_id}
+                        onClick={() => addVideo(video)}
+                      >
+                        {addingId === video.video_id ? (
+                          <Loader2 size={17} className="spin" />
+                        ) : (
+                          <Plus size={18} />
+                        )}
+
+                        <span>Add</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {results.length > 0 && <div className="results-list">{results.map((video) => <div className="video-result" key={video.video_id}>
               <img src={video.thumbnail} alt="" /><div className="video-meta"><b>{video.title}</b><span>{video.channel}</span></div>
               <button className="add-btn" disabled={addingId === video.video_id} onClick={() => addVideo(video)}>{addingId === video.video_id ? <Loader2 className="spin" size={17}/> : <Plus size={18}/>}<span>Add</span></button>
@@ -561,6 +803,96 @@ export default function App() {
               })}
             </div>
             <button className="invite-inline" onClick={copyRoomLink}><Plus size={15}/> Invite another friend</button>
+          </section>
+
+          <section className="chat-panel">
+            <div className="chat-header">
+              <div>
+                <div className="section-kicker">ROOM CONVERSATION</div>
+                <h2>
+                  <Users size={18} />
+                  Temporary chat
+                </h2>
+              </div>
+
+              <span className="chat-expiry">
+                <Clock3 size={13} />
+                Session only
+              </span>
+            </div>
+
+            <div className="chat-messages">
+              {chatMessages.length === 0 ? (
+                <div className="chat-empty">
+                  <div className="chat-empty-icon">
+                    <Radio size={22} />
+                  </div>
+                  <b>No messages yet</b>
+                  <p>Say hello to your listening crew.</p>
+                </div>
+              ) : (
+                chatMessages.map((message) => {
+                  const mine = message.user_id === myUserId;
+
+                  return (
+                    <div
+                      key={message.id}
+                      className={mine ? "chat-message mine" : "chat-message"}
+                    >
+                      {!mine && (
+                        <span className="chat-sender">
+                          {message.display_name}
+                        </span>
+                      )}
+
+                      <div className="chat-bubble">
+                        {message.body}
+                      </div>
+
+                      <span className="chat-time">
+                        {new Date(message.created_at).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit"
+                        })}
+                      </span>
+                    </div>
+                  );
+                })
+              )}
+
+              <div ref={chatEndRef} />
+            </div>
+
+            {chatError && (
+              <p className="chat-error">{chatError}</p>
+            )}
+
+            <form className="chat-form" onSubmit={sendChatMessage}>
+              <input
+                value={chatDraft}
+                onChange={(event) => setChatDraft(event.target.value)}
+                placeholder="Message your friends..."
+                maxLength={1000}
+                aria-label="Chat message"
+              />
+
+              <button
+                type="submit"
+                disabled={!chatDraft.trim() || chatSending}
+                aria-label="Send message"
+              >
+                {chatSending ? (
+                  <Loader2 size={17} className="spin" />
+                ) : (
+                  <Plus size={18} />
+                )}
+              </button>
+            </form>
+
+            <div className="chat-footnote">
+              <Clock3 size={12} />
+              Messages disappear when everyone leaves.
+            </div>
           </section>
 
           <aside className="queue-panel">
