@@ -1423,3 +1423,8 @@ input:focus-visible {
     max-height: 300px;
   }
 }
+
+.chat-messages {
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+}

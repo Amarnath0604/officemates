@@ -10,7 +10,7 @@ import { createClient } from "@supabase/supabase-js";
 import {
   Search, Plus, Play, Pause, SkipForward, Users, Copy, Check,
   Music2, Youtube, Link2, X, Radio, Headphones, ListMusic, Loader2,
-  Crown, GripVertical, ShieldCheck, Clock3, Volume2, LogOut, Sparkles
+  Crown, GripVertical, ShieldCheck, Clock3, Volume2, LogOut
 } from "lucide-react";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
@@ -53,9 +53,6 @@ export default function App() {
   const [results, setResults] = useState([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState("");
-  const [suggestions, setSuggestions] = useState([]);
-  const [loadingSuggestions, setLoadingSuggestions] = useState(false);
-  const [suggestionError, setSuggestionError] = useState("");
   const [addingId, setAddingId] = useState("");
   const [pasteUrl, setPasteUrl] = useState("");
   const [showAddLink, setShowAddLink] = useState(false);
@@ -65,7 +62,6 @@ export default function App() {
   const [chatDraft, setChatDraft] = useState("");
   const [chatSending, setChatSending] = useState(false);
   const [chatError, setChatError] = useState("");
-  const chatEndRef = useRef(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [playerReady, setPlayerReady] = useState(false);
@@ -78,6 +74,7 @@ export default function App() {
   const heartbeatRef = useRef(null);
   const progressRef = useRef(null);
   const syncTimerRef = useRef(null);
+  const advancingRef = useRef(false);
   const isHost = Boolean(room?.owner_id && myUserId && room.owner_id === myUserId);
   const myMember = members.find((member) => member.user_id === myUserId);
   const onlineMembers = members.filter((member) => Date.now() - new Date(member.last_seen_at).getTime() < 60000);
@@ -231,11 +228,20 @@ export default function App() {
   const syncPlayerToRoom = useCallback((nextRoom, force = false) => {
     const player = playerRef.current;
 
-    if (
-      !player ||
-      !playerReadyRef.current ||
-      !nextRoom?.current_video_id
-    ) {
+    if (!player || !playerReadyRef.current) return;
+
+    // An empty room must stop the old YouTube video. Otherwise the iframe
+    // can keep playing the last track after the database queue is exhausted.
+    if (!nextRoom?.current_video_id) {
+      try {
+        player.stopVideo?.();
+      } catch (error) {
+        console.error("Could not stop the player:", error);
+      }
+      lastLoadedVideoRef.current = "";
+      isApplyingRemoteRef.current = false;
+      setCurrentTime(0);
+      setDuration(0);
       return;
     }
 
@@ -330,6 +336,7 @@ export default function App() {
         onReady: () => {
           playerReadyRef.current = true;
           setPlayerReady(true);
+          if (roomRef.current) syncPlayerToRoom(roomRef.current, true);
         },
         onStateChange: async (event) => {
           if (isApplyingRemoteRef.current || !roomRef.current) return;
@@ -408,84 +415,6 @@ export default function App() {
     finally { setSearching(false); }
   };
 
-  const loadSongSuggestions = async () => {
-    if (!room?.current_video_id) {
-      setSuggestionError("Play a song first to discover similar music.");
-      return;
-    }
-
-    if (!YOUTUBE_KEY) {
-      setSuggestionError("YouTube API key is missing.");
-      return;
-    }
-
-    setLoadingSuggestions(true);
-    setSuggestionError("");
-    setSuggestions([]);
-
-    try {
-      const currentTitle =
-        room.current_video_title || "music";
-
-      const params = new URLSearchParams({
-        part: "snippet",
-        type: "video",
-        maxResults: "12",
-        q: `${currentTitle} similar songs`,
-        videoEmbeddable: "true",
-        key: YOUTUBE_KEY
-      });
-
-      const response = await fetch(
-        `https://www.googleapis.com/youtube/v3/search?${params}`
-      );
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.error?.message || "Unable to load song suggestions."
-        );
-      }
-
-      // Exclude the currently playing song and queued songs.
-      const existingIds = new Set([
-        room.current_video_id,
-        ...queue.map((item) => item.video_id)
-      ]);
-
-      const recommended = (data.items || [])
-        .filter((item) => {
-          const id = item.id?.videoId;
-
-          return id && !existingIds.has(id);
-        })
-        .map((item) => ({
-          video_id: item.id.videoId,
-          title: item.snippet.title,
-          channel: item.snippet.channelTitle,
-          thumbnail:
-            item.snippet.thumbnails?.medium?.url ||
-            item.snippet.thumbnails?.default?.url
-        }));
-
-      setSuggestions(recommended);
-
-      if (!recommended.length) {
-        setSuggestionError("No new suggestions found. Try again later.");
-      }
-    } catch (error) {
-      setSuggestionError(error.message);
-    } finally {
-      setLoadingSuggestions(false);
-    }
-  };
-
-  useEffect(() => {
-    setSuggestions([]);
-    setSuggestionError("");
-  }, [room?.current_video_id]);
-
   const addVideo = async (video) => {
     if (!supabase || !roomId) return;
     setAddingId(video.video_id);
@@ -524,31 +453,65 @@ export default function App() {
   };
 
   const playNext = async (expectedVideoId = roomRef.current?.current_video_id) => {
-    if (!supabase || !roomId) return;
-    // The database function locks the room row, so simultaneous ENDED events
-    // from several members can only advance the queue once.
-    const { data, error } = await supabase.rpc("advance_room_queue", {
-      target_room: roomId,
-      expected_video: expectedVideoId
-    });
-    if (error) flash(error.message);
-    else if (data?.advanced && !data?.video_id) flash("Queue finished");
+    if (!supabase || !roomId || advancingRef.current) return;
+
+    advancingRef.current = true;
+    try {
+      // The RPC must lock the room row and compare expected_video so that
+      // simultaneous ENDED events from different members advance only once.
+      const { data, error } = await supabase.rpc("advance_room_queue", {
+        target_room: roomId,
+        expected_video: expectedVideoId ?? null
+      });
+
+      if (error) {
+        flash(error.message);
+      } else if (data?.advanced && !data?.video_id) {
+        flash("Queue finished");
+      }
+    } finally {
+      advancingRef.current = false;
+    }
   };
 
   const roomControl = async (action, time) => {
-    if (!playerRef.current || !supabase) return;
+    if (!supabase || !roomId || !roomRef.current?.current_video_id) return;
+
     const player = playerRef.current;
-    if (action === "play") {
-      player.playVideo();
-      await supabase.from("rooms").update({ playback_state: "playing", current_time: player.getCurrentTime?.() || 0, updated_at: new Date().toISOString() }).eq("id", roomId);
+    const currentPosition = Number.isFinite(time)
+      ? Math.max(0, time)
+      : (player?.getCurrentTime?.() || Number(roomRef.current.current_time) || 0);
+
+    const update = action === "play"
+      ? { playback_state: "playing", current_time: currentPosition, updated_at: new Date().toISOString() }
+      : action === "pause"
+        ? { playback_state: "paused", current_time: currentPosition, updated_at: new Date().toISOString() }
+        : action === "seek"
+          ? { current_time: currentPosition, updated_at: new Date().toISOString() }
+          : null;
+
+    if (!update) return;
+
+    // Persist the shared intent first. Realtime sync then applies it to every
+    // member, including this device and hardware/media-session controls.
+    const { data, error } = await supabase
+      .from("rooms")
+      .update(update)
+      .eq("id", roomId)
+      .select()
+      .single();
+
+    if (error) {
+      flash(`Playback update failed: ${error.message}`);
+      return;
     }
-    if (action === "pause") {
-      player.pauseVideo();
-      await supabase.from("rooms").update({ playback_state: "paused", current_time: player.getCurrentTime?.() || 0, updated_at: new Date().toISOString() }).eq("id", roomId);
-    }
-    if (action === "seek") {
-      player.seekTo(time, true);
-      await supabase.from("rooms").update({ current_time: time, updated_at: new Date().toISOString() }).eq("id", roomId);
+
+    if (data) setRoom(data);
+
+    if (player && playerReadyRef.current) {
+      if (action === "play") player.playVideo();
+      if (action === "pause") player.pauseVideo();
+      if (action === "seek") player.seekTo(currentPosition, true);
     }
   };
 
@@ -602,13 +565,6 @@ export default function App() {
     setChatSending(false);
   };
 
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({
-      behavior: "smooth",
-      block: "end"
-    });
-  }, [chatMessages]);
-
   const copyRoomLink = async () => {
     await navigator.clipboard.writeText(shareUrl);
     setCopied(true); window.setTimeout(() => setCopied(false), 1800);
@@ -631,6 +587,48 @@ export default function App() {
 
   const currentTitle = room?.current_video_title || "Pick a song to get the room started";
   const isPlaying = room?.playback_state === "playing";
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+
+    const mediaSession = navigator.mediaSession;
+    if (typeof window.MediaMetadata === "function" && room?.current_video_id) {
+      mediaSession.metadata = new window.MediaMetadata({
+        title: currentTitle,
+        artist: "TuneRoom",
+        album: `Room ${roomId}`
+      });
+    } else {
+      mediaSession.metadata = null;
+    }
+
+    mediaSession.playbackState = isPlaying ? "playing" : "paused";
+
+    const handlers = {
+      play: () => roomControl("play"),
+      pause: () => roomControl("pause"),
+      nexttrack: () => playNext(roomRef.current?.current_video_id),
+      seekto: (event) => {
+        if (Number.isFinite(event.seekTime)) roomControl("seek", event.seekTime);
+      }
+    };
+
+    for (const [action, handler] of Object.entries(handlers)) {
+      try {
+        mediaSession.setActionHandler(action, handler);
+      } catch {
+        // Some browsers implement Media Session without supporting every action.
+      }
+    }
+
+    return () => {
+      for (const action of Object.keys(handlers)) {
+        try {
+          mediaSession.setActionHandler(action, null);
+        } catch {}
+      }
+    };
+  }, [roomId, room?.current_video_id, currentTitle, isPlaying]);
 
   if (!roomReady) {
     return (
@@ -701,84 +699,15 @@ export default function App() {
                 <h2>Search YouTube</h2>
               </div>
 
-              <div style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "12px"
-              }}>
-                <button
-                  type="button"
-                  className="link-add-toggle"
-                  onClick={loadSongSuggestions}
-                  disabled={loadingSuggestions || !room?.current_video_id}
-                >
-                  {loadingSuggestions ? (
-                    <Loader2 size={16} className="spin" />
-                  ) : (
-                    <Sparkles size={16} />
-                  )}
-
-                  {loadingSuggestions ? "Finding..." : "Suggestions"}
-                </button>
-
-                <span className="youtube-label">
-                  <Youtube size={17} /> YouTube
-                </span>
-              </div>
+              <span className="youtube-label">
+                <Youtube size={17} /> YouTube
+              </span>
             </div>
             <form className="search-form" onSubmit={searchYouTube}>
               <Search size={19} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search songs, artists, videos..." />
               <button type="submit" disabled={searching}>{searching ? <Loader2 className="spin" size={18} /> : "Search"}</button>
             </form>
             {searchError && <p className="search-message">{searchError}</p>}
-            {/* YouTube song suggestions */}
-            {suggestionError && (
-              <p className="search-message">
-                {suggestionError}
-              </p>
-            )}
-
-            {suggestions.length > 0 && (
-              <div className="suggestions-section">
-                <div className="section-kicker">
-                  <Sparkles size={14} />
-                  RECOMMENDED FOR THIS SONG
-                </div>
-
-                <div className="results-list">
-                  {suggestions.map((video) => (
-                    <div
-                      className="video-result"
-                      key={video.video_id}
-                    >
-                      <img
-                        src={video.thumbnail}
-                        alt=""
-                      />
-
-                      <div className="video-meta">
-                        <b>{video.title}</b>
-                        <span>{video.channel}</span>
-                      </div>
-
-                      <button
-                        className="add-btn"
-                        disabled={addingId === video.video_id}
-                        onClick={() => addVideo(video)}
-                      >
-                        {addingId === video.video_id ? (
-                          <Loader2 size={17} className="spin" />
-                        ) : (
-                          <Plus size={18} />
-                        )}
-
-                        <span>Add</span>
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
             {results.length > 0 && <div className="results-list">{results.map((video) => <div className="video-result" key={video.video_id}>
               <img src={video.thumbnail} alt="" /><div className="video-meta"><b>{video.title}</b><span>{video.channel}</span></div>
               <button className="add-btn" disabled={addingId === video.video_id} onClick={() => addVideo(video)}>{addingId === video.video_id ? <Loader2 className="spin" size={17}/> : <Plus size={18}/>}<span>Add</span></button>
@@ -860,7 +789,6 @@ export default function App() {
                 })
               )}
 
-              <div ref={chatEndRef} />
             </div>
 
             {chatError && (
