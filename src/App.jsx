@@ -10,7 +10,7 @@ import { createClient } from "@supabase/supabase-js";
 import {
   Search, Plus, Play, Pause, SkipForward, Users, Copy, Check,
   Music2, Youtube, Link2, X, Radio, Headphones, ListMusic, Loader2,
-  Crown, GripVertical, ShieldCheck, Clock3, Volume2, LogOut
+  Crown, GripVertical, ShieldCheck, Clock3, LogOut
 } from "lucide-react";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
@@ -75,9 +75,11 @@ export default function App() {
   const progressRef = useRef(null);
   const syncTimerRef = useRef(null);
   const advancingRef = useRef(false);
+  const endedVideoRef = useRef("");
   const isHost = Boolean(room?.owner_id && myUserId && room.owner_id === myUserId);
-  const myMember = members.find((member) => member.user_id === myUserId);
-  const onlineMembers = members.filter((member) => Date.now() - new Date(member.last_seen_at).getTime() < 60000);
+  const isMemberOnline = (member) => Date.now() - new Date(member.last_seen_at).getTime() < 60000;
+  const onlineMembers = members.filter(isMemberOnline);
+  const headerMembers = [...members].sort((a, b) => Number(isMemberOnline(b)) - Number(isMemberOnline(a)));
   const shareUrl = useMemo(() => {
     const url = new URL(location.href);
     url.searchParams.set("room", roomId);
@@ -153,6 +155,7 @@ export default function App() {
       if (memberError) throw memberError;
       setName(displayName);
       setMyUserId(user.id);
+      roomRef.current = roomRow;
       setRoom(roomRow);
       history.replaceState({}, "", `?room=${code}`);
       setRoomId(code);
@@ -172,7 +175,7 @@ export default function App() {
     if (roomError) console.error(roomError);
     if (queueError) console.error(queueError);
     if (memberError) console.error(memberError);
-    if (roomData) setRoom(roomData);
+    if (roomData) { roomRef.current = roomData; setRoom(roomData); }
     if (queueData) setQueue(queueData);
     if (memberData) setMembers(memberData);
   }, [roomId]);
@@ -202,7 +205,7 @@ export default function App() {
     loadRoomData();
     const channel = supabase.channel(`room-${roomId}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "rooms", filter: `id=eq.${roomId}` }, (payload) => {
-        if (payload.new) setRoom(payload.new);
+        if (payload.new) { roomRef.current = payload.new; setRoom(payload.new); }
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "queue_items", filter: `room_id=eq.${roomId}` }, loadRoomData)
       .on("postgres_changes", { event: "*", schema: "public", table: "room_members", filter: `room_id=eq.${roomId}` }, loadRoomData)
@@ -229,6 +232,10 @@ export default function App() {
     const player = playerRef.current;
 
     if (!player || !playerReadyRef.current) return;
+
+    if (nextRoom?.current_video_id !== lastLoadedVideoRef.current) {
+      endedVideoRef.current = "";
+    }
 
     // An empty room must stop the old YouTube video. Otherwise the iframe
     // can keep playing the last track after the database queue is exhausted.
@@ -269,7 +276,12 @@ export default function App() {
           lastLoadedVideoRef.current = nextRoom.current_video_id;
           isApplyingRemoteRef.current = true;
 
-          player.loadVideoById(nextRoom.current_video_id, targetTime);
+          // loadVideoById starts playback; cueVideoById keeps a paused room paused.
+          if (nextRoom.playback_state === "playing") {
+            player.loadVideoById(nextRoom.current_video_id, targetTime);
+          } else {
+            player.cueVideoById(nextRoom.current_video_id, targetTime);
+          }
 
           window.setTimeout(() => {
             isApplyingRemoteRef.current = false;
@@ -308,7 +320,8 @@ export default function App() {
         }, 700);
       } else if (
         state !== "playing" &&
-        playerState === window.YT.PlayerState.PLAYING
+        (playerState === window.YT.PlayerState.PLAYING ||
+          playerState === window.YT.PlayerState.BUFFERING)
       ) {
         isApplyingRemoteRef.current = true;
         player.pauseVideo();
@@ -326,6 +339,10 @@ export default function App() {
     if (room && playerReady) syncPlayerToRoom(room, true);
   }, [room?.current_video_id, room?.playback_state, playerReady, syncPlayerToRoom]);
 
+  useEffect(() => {
+    if (room && playerReady) syncPlayerToRoom(room, false);
+  }, [room?.current_time, room?.updated_at, playerReady, syncPlayerToRoom]);
+
   const createPlayer = () => {
     if (!window.YT?.Player || playerRef.current) return;
     playerRef.current = new window.YT.Player("youtube-player", {
@@ -338,13 +355,24 @@ export default function App() {
           setPlayerReady(true);
           if (roomRef.current) syncPlayerToRoom(roomRef.current, true);
         },
-        onStateChange: async (event) => {
-          if (isApplyingRemoteRef.current || !roomRef.current) return;
+        onStateChange: (event) => {
+          if (!roomRef.current) return;
+
           if (event.data === window.YT.PlayerState.PLAYING) {
             setDuration(event.target.getDuration?.() || 0);
-
           }
-          if (event.data === window.YT.PlayerState.ENDED) playNext(roomRef.current?.current_video_id);
+
+          if (event.data === window.YT.PlayerState.ENDED) {
+            const endedId = event.target.getVideoData?.()?.video_id || "";
+            const sharedId = roomRef.current.current_video_id;
+
+            // Ignore a late ENDED event from the previous video after a remote
+            // Next action, but advance once when the currently shared track ends.
+            if (sharedId && endedId === sharedId && endedVideoRef.current !== sharedId) {
+              endedVideoRef.current = sharedId;
+              playNext(sharedId);
+            }
+          }
         }
       }
     });
@@ -465,9 +493,12 @@ export default function App() {
       });
 
       if (error) {
-        flash(error.message);
-      } else if (data?.advanced && !data?.video_id) {
-        flash("Queue finished");
+        flash(`Could not play the next song: ${error.message}`);
+      } else {
+        if (data?.advanced && !data?.video_id) flash("Queue finished");
+        // Re-read after the RPC so this device updates even if its Realtime
+        // event arrives late. Other members receive the same rooms row change.
+        await loadRoomData();
       }
     } finally {
       advancingRef.current = false;
@@ -492,27 +523,23 @@ export default function App() {
 
     if (!update) return;
 
-    // Persist the shared intent first. Realtime sync then applies it to every
-    // member, including this device and hardware/media-session controls.
-    const { data, error } = await supabase
+    // Every member writes the same shared room row. The room's Realtime event
+    // (and the local state update below) drives playback on every participant.
+    const { error } = await supabase
       .from("rooms")
       .update(update)
-      .eq("id", roomId)
-      .select()
-      .single();
+      .eq("id", roomId);
 
     if (error) {
       flash(`Playback update failed: ${error.message}`);
       return;
     }
 
-    if (data) setRoom(data);
-
-    if (player && playerReadyRef.current) {
-      if (action === "play") player.playVideo();
-      if (action === "pause") player.pauseVideo();
-      if (action === "seek") player.seekTo(currentPosition, true);
-    }
+    // Update this tab immediately without requiring an UPDATE ... RETURNING
+    // response. The database row remains the shared source of truth.
+    const nextRoom = { ...roomRef.current, ...update };
+    roomRef.current = nextRoom;
+    setRoom(nextRoom);
   };
 
   const removeQueueItem = async (item) => {
@@ -662,7 +689,33 @@ export default function App() {
         <a className="brand" href="/" onClick={(e) => { e.preventDefault(); leaveRoom(); }}><span className="brand-icon"><Headphones size={20} /></span><span>TuneRoom</span><span className="version-tag">2.0</span></a>
         <div className="room-pill"><span className="live-dot" /> ROOM <b>{roomId}</b></div>
         <div className="top-actions">
-          <button className="share-btn" onClick={copyRoomLink}>{copied ? <Check size={16} /> : <Copy size={16} />}{copied ? "Copied!" : "Invite friends"}</button>
+          <div className="header-friends" aria-label={`${members.length} friends in this room, ${onlineMembers.length} online`}>
+            <div className="avatar-stack">
+              {headerMembers.slice(0, 5).map((member) => {
+                const online = isMemberOnline(member);
+                return (
+                  <span
+                    key={member.user_id}
+                    className={`header-avatar ${online ? "online" : "away"}`}
+                    title={`${member.display_name}${member.user_id === myUserId ? " (you)" : ""} · ${online ? "Online" : "Away"}`}
+                  >
+                    {member.avatar || "🎧"}
+                    <i className="avatar-presence" />
+                  </span>
+                );
+              })}
+              {headerMembers.length > 5 && (
+                <span className="avatar-overflow" title={`${headerMembers.length - 5} more friends`}>
+                  +{headerMembers.length - 5}
+                </span>
+              )}
+            </div>
+            <span className="header-friends-count">{onlineMembers.length} online</span>
+          </div>
+          <button className="share-btn" onClick={copyRoomLink}>
+            {copied ? <Check size={16} /> : <Copy size={16} />}
+            <span className="share-label">{copied ? "Copied!" : "Invite friends"}</span>
+          </button>
           <button className="icon-btn leave-btn" title="Leave room" onClick={leaveRoom}><LogOut size={16}/></button>
         </div>
       </header>
@@ -675,7 +728,7 @@ export default function App() {
           </div>
           <div className="player-frame">
             <div id="youtube-player" />
-            {!room?.current_video_id && <div className="player-empty"><div className="empty-disc"><Music2 size={30} /></div><h3>Your room is ready</h3><p>Search for a song or paste a YouTube link. The host can start the queue.</p></div>}
+            {!room?.current_video_id && <div className="player-empty"><div className="empty-disc"><Music2 size={30} /></div><h3>Your room is ready</h3><p>Search for a song or paste a YouTube link. Anyone in the room can start the queue.</p></div>}
             {room?.current_video_id && !playerReady && <div className="player-loading"><Loader2 className="spin" size={24}/><span>Connecting to YouTube player…</span></div>}
           </div>
           <div className="player-toolbar">
@@ -718,21 +771,6 @@ export default function App() {
         </section>
 
         <aside className="side-column">
-          <section className="people-panel">
-            <div className="panel-title"><div><div className="section-kicker">IN THE ROOM</div><h2><Users size={19}/> Friends <span className="count-pill">{onlineMembers.length}</span></h2></div><span className="online-label"><i/> {onlineMembers.length} online</span></div>
-            <div className="people-list">
-              {members.map((member) => {
-                const online = Date.now() - new Date(member.last_seen_at).getTime() < 60000;
-                return <div className="person-row" key={member.user_id}>
-                  <div className={`person-avatar ${online ? "online" : ""}`}>{member.avatar || "🎧"}</div>
-                  <div className="person-info"><b>{member.display_name}{member.user_id === myUserId ? " (you)" : ""}</b><span>{online ? "In the room" : "Away"}</span></div>
-                  {room?.owner_id === member.user_id && <span className="host-mark" title="Room host"><Crown size={14}/></span>}
-                  <span className={online ? "presence-dot on" : "presence-dot"}/>
-                </div>;
-              })}
-            </div>
-            <button className="invite-inline" onClick={copyRoomLink}><Plus size={15}/> Invite another friend</button>
-          </section>
 
           <section className="chat-panel">
             <div className="chat-header">
