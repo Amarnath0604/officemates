@@ -9,19 +9,25 @@ import React, {
 import { createClient } from "@supabase/supabase-js";
 import {
   Search, Plus, Play, Pause, SkipForward, Users, Copy, Check,
-  Music2, Youtube, Link2, X, Radio, Headphones, ListMusic, Loader2,
-  Crown, GripVertical, ShieldCheck, Clock3, LogOut
+  Music2, Youtube, X, Radio, Headphones, ListMusic, Loader2,
+  Crown, GripVertical, ShieldCheck, Clock3, LogOut, MessageCircle, Send, ArrowRight
 } from "lucide-react";
+import {
+  SunMoonThemeToggle,
+  applyDocumentTheme,
+  getInitialTheme
+} from "./components/SunMoonThemeToggle";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
 const YOUTUBE_KEY = import.meta.env.VITE_YOUTUBE_API_KEY;
 const supabase = SUPABASE_URL && SUPABASE_KEY ? createClient(SUPABASE_URL, SUPABASE_KEY) : null;
-const AVATARS = ["🎧", "🐱", "🐼", "🦊", "🐸", "🐻", "🐯", "🐰", "🦄", "🐙"];
+const DEFAULT_AVATAR = "🎧";
 const roomCode = () => Math.random().toString(36).slice(2, 8).toUpperCase();
 const videoIdFromUrl = (value) => {
+  const trimmed = value.trim();
   try {
-    const url = new URL(value);
+    const url = new URL(trimmed);
     if (url.hostname.includes("youtu.be")) return url.pathname.slice(1).split("/")[0];
     if (url.hostname.includes("youtube.com")) {
       if (url.pathname === "/watch") return url.searchParams.get("v");
@@ -29,8 +35,8 @@ const videoIdFromUrl = (value) => {
       const marker = parts.findIndex((part) => ["embed", "shorts", "live"].includes(part));
       if (marker >= 0) return parts[marker + 1];
     }
-  } catch {}
-  return /^[\w-]{11}$/.test(value.trim()) ? value.trim() : null;
+  } catch { }
+  return /^[\w-]{11}$/.test(trimmed) ? trimmed : null;
 };
 const formatTime = (seconds = 0) => {
   const value = Math.max(0, Math.floor(Number(seconds) || 0));
@@ -42,7 +48,6 @@ export default function App() {
   const [roomReady, setRoomReady] = useState(false);
   const [roomError, setRoomError] = useState("");
   const [nameDraft, setNameDraft] = useState(localStorage.getItem("tuneroom-name") || "");
-  const [avatarDraft, setAvatarDraft] = useState(localStorage.getItem("tuneroom-avatar") || "🎧");
   const [name, setName] = useState("");
   const [myUserId, setMyUserId] = useState("");
   const [room, setRoom] = useState(null);
@@ -54,14 +59,14 @@ export default function App() {
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState("");
   const [addingId, setAddingId] = useState("");
-  const [pasteUrl, setPasteUrl] = useState("");
-  const [showAddLink, setShowAddLink] = useState(false);
   const [notice, setNotice] = useState("");
   const [draggedId, setDraggedId] = useState("");
   const [chatMessages, setChatMessages] = useState([]);
   const [chatDraft, setChatDraft] = useState("");
   const [chatSending, setChatSending] = useState(false);
   const [chatError, setChatError] = useState("");
+  const [chatOpen, setChatOpen] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [playerReady, setPlayerReady] = useState(false);
@@ -70,12 +75,25 @@ export default function App() {
   const channelRef = useRef(null);
   const roomRef = useRef(null);
   const isApplyingRemoteRef = useRef(false);
+  const remoteActionUntilRef = useRef(0);
+  const remoteTimerRef = useRef(null);
   const lastLoadedVideoRef = useRef("");
+  const lastSeekAtRef = useRef(0);
+  const lastPlayAttemptAtRef = useRef(0);
+  const checkpointAnchorRef = useRef(null);
+  const hasInitialSyncRef = useRef(false);
   const heartbeatRef = useRef(null);
   const progressRef = useRef(null);
   const syncTimerRef = useRef(null);
   const advancingRef = useRef(false);
   const endedVideoRef = useRef("");
+  const roomControlRef = useRef(null);
+  const playNextRef = useRef(null);
+  const chatOpenRef = useRef(false);
+  const chatWrapRef = useRef(null);
+  const chatListRef = useRef(null);
+  const seenMsgIdsRef = useRef(new Set());
+  const chatBootstrappedRef = useRef(false);
   const isHost = Boolean(room?.owner_id && myUserId && room.owner_id === myUserId);
   const isMemberOnline = (member) => Date.now() - new Date(member.last_seen_at).getTime() < 60000;
   const onlineMembers = members.filter(isMemberOnline);
@@ -86,7 +104,23 @@ export default function App() {
     return url.toString();
   }, [roomId]);
 
+  useEffect(() => {
+    applyDocumentTheme(getInitialTheme(), 0);
+  }, []);
+
   useEffect(() => { roomRef.current = room; }, [room]);
+  useEffect(() => { chatOpenRef.current = chatOpen; }, [chatOpen]);
+
+  const markRemoteAction = useCallback((ms = 1200) => {
+    isApplyingRemoteRef.current = true;
+    remoteActionUntilRef.current = Date.now() + ms;
+    window.clearTimeout(remoteTimerRef.current);
+    remoteTimerRef.current = window.setTimeout(() => {
+      if (Date.now() >= remoteActionUntilRef.current - 20) {
+        isApplyingRemoteRef.current = false;
+      }
+    }, ms);
+  }, []);
 
   const flash = (message) => {
     setNotice(message);
@@ -111,7 +145,7 @@ export default function App() {
       const code = (createNew || !roomId.trim() ? roomCode() : roomId.trim().toUpperCase());
       const displayName = nameDraft.trim().slice(0, 24);
       localStorage.setItem("tuneroom-name", displayName);
-      localStorage.setItem("tuneroom-avatar", avatarDraft);
+      const avatar = localStorage.getItem("tuneroom-avatar") || DEFAULT_AVATAR;
       let roomRow;
       if (createNew || !roomId.trim()) {
         const { data, error } = await supabase.from("rooms").insert({ id: code, owner_id: user.id }).select().single();
@@ -150,11 +184,17 @@ export default function App() {
 
       if (staleMemberError) throw staleMemberError;
       const { error: memberError } = await supabase.from("room_members").upsert({
-        room_id: code, user_id: user.id, display_name: displayName, avatar: avatarDraft, last_seen_at: new Date().toISOString()
+        room_id: code, user_id: user.id, display_name: displayName, avatar, last_seen_at: new Date().toISOString()
       }, { onConflict: "room_id,user_id" });
       if (memberError) throw memberError;
       setName(displayName);
       setMyUserId(user.id);
+      lastLoadedVideoRef.current = "";
+      endedVideoRef.current = "";
+      lastSeekAtRef.current = 0;
+      lastPlayAttemptAtRef.current = 0;
+      checkpointAnchorRef.current = null;
+      hasInitialSyncRef.current = false;
       roomRef.current = roomRow;
       setRoom(roomRow);
       history.replaceState({}, "", `?room=${code}`);
@@ -196,13 +236,34 @@ export default function App() {
       return;
     }
 
-    setChatMessages(data || []);
+    const nextMessages = data || [];
+    setChatMessages(nextMessages);
     setChatError("");
-  }, [roomId]);
+
+    if (!chatBootstrappedRef.current) {
+      chatBootstrappedRef.current = true;
+      nextMessages.forEach((msg) => seenMsgIdsRef.current.add(msg.id));
+      if (chatOpenRef.current) setUnreadCount(0);
+    } else {
+      let newlyArrived = 0;
+      for (const msg of nextMessages) {
+        if (!seenMsgIdsRef.current.has(msg.id)) {
+          seenMsgIdsRef.current.add(msg.id);
+          if (!chatOpenRef.current && msg.user_id !== myUserId) {
+            newlyArrived += 1;
+          }
+        }
+      }
+      if (newlyArrived > 0) {
+        setUnreadCount((prev) => prev + newlyArrived);
+      }
+    }
+  }, [roomId, myUserId]);
 
   useEffect(() => {
     if (!roomReady || !supabase) return;
     loadRoomData();
+    loadChatMessages();
     const channel = supabase.channel(`room-${roomId}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "rooms", filter: `id=eq.${roomId}` }, (payload) => {
         if (payload.new) { roomRef.current = payload.new; setRoom(payload.new); }
@@ -247,34 +308,59 @@ export default function App() {
       }
       lastLoadedVideoRef.current = "";
       isApplyingRemoteRef.current = false;
+      remoteActionUntilRef.current = 0;
+      lastSeekAtRef.current = 0;
+      lastPlayAttemptAtRef.current = 0;
+      checkpointAnchorRef.current = null;
       setCurrentTime(0);
       setDuration(0);
       return;
     }
 
     try {
-      const checkpointTime = Math.max(
-        0,
-        Number(nextRoom.current_time) || 0
+      const checkpointTime = Math.max(0, Number(nextRoom.current_time) || 0);
+      const signature = `${nextRoom.current_video_id}|${nextRoom.playback_state}|${checkpointTime}|${nextRoom.updated_at || ""}`;
+
+      // Anchor each new room checkpoint to local monotonic time so server/client
+      // clock skew never freezes or rewinds targetTime on 1-second sync ticks.
+      if (checkpointAnchorRef.current?.signature !== signature) {
+        let baseTime = checkpointTime;
+        if (!hasInitialSyncRef.current) {
+          hasInitialSyncRef.current = true;
+          const checkpointTimestamp = Date.parse(nextRoom.updated_at || "");
+          const rawAge = Number.isFinite(checkpointTimestamp)
+            ? (Date.now() - checkpointTimestamp) / 1000
+            : 0;
+          const initialAge = rawAge > 0 && rawAge < 3600 ? rawAge : 0;
+          baseTime = checkpointTime + (nextRoom.playback_state === "playing" ? initialAge : 0);
+        }
+        checkpointAnchorRef.current = {
+          signature,
+          baseTime,
+          anchoredAt: Date.now()
+        };
+      }
+
+      const anchor = checkpointAnchorRef.current;
+      let targetTime = anchor.baseTime + (
+        nextRoom.playback_state === "playing"
+          ? Math.max(0, (Date.now() - anchor.anchoredAt) / 1000)
+          : 0
       );
 
-      // Supabase stores periodic checkpoints, not a continuously moving clock.
-      // Advance the checkpoint by its age so clients do not seek backwards
-      // to the same old timestamp on every synchronization tick.
-      const checkpointTimestamp = Date.parse(nextRoom.updated_at || "");
-      const elapsed = Number.isFinite(checkpointTimestamp)
-        ? Math.max(0, (Date.now() - checkpointTimestamp) / 1000)
-        : 0;
-      const targetTime = checkpointTime + (
-        nextRoom.playback_state === "playing" ? elapsed : 0
-      );
+      const knownDuration = player.getDuration?.() || 0;
+      if (knownDuration > 0) {
+        targetTime = Math.min(targetTime, Math.max(0, knownDuration - 0.5));
+      }
 
       const currentVideo = player.getVideoData?.()?.video_id || "";
 
       if (currentVideo !== nextRoom.current_video_id) {
         if (lastLoadedVideoRef.current !== nextRoom.current_video_id) {
           lastLoadedVideoRef.current = nextRoom.current_video_id;
-          isApplyingRemoteRef.current = true;
+          lastSeekAtRef.current = Date.now();
+          lastPlayAttemptAtRef.current = Date.now();
+          markRemoteAction(2500);
 
           // loadVideoById starts playback; cueVideoById keeps a paused room paused.
           if (nextRoom.playback_state === "playing") {
@@ -282,58 +368,57 @@ export default function App() {
           } else {
             player.cueVideoById(nextRoom.current_video_id, targetTime);
           }
-
-          window.setTimeout(() => {
-            isApplyingRemoteRef.current = false;
-          }, 1500);
         }
         return;
       }
 
       lastLoadedVideoRef.current = nextRoom.current_video_id;
 
+      const state = nextRoom.playback_state;
+      const playerState = player.getPlayerState?.();
+      const isPlayingState = playerState === window.YT.PlayerState.PLAYING;
+      const isBufferingState = playerState === window.YT.PlayerState.BUFFERING;
+      const seekCooldown = Date.now() - lastSeekAtRef.current < 3500;
+      const playAttemptCooldown = Date.now() - lastPlayAttemptAtRef.current < 3500;
       const actualTime = player.getCurrentTime?.() || 0;
       const drift = Math.abs(actualTime - targetTime);
 
-      if (force || drift > 3) {
-        isApplyingRemoteRef.current = true;
-        player.seekTo(targetTime, true);
-
-        window.setTimeout(() => {
-          isApplyingRemoteRef.current = false;
-        }, 700);
+      if (state === "playing" && !isPlayingState && !isBufferingState) {
+        if (force || !playAttemptCooldown) {
+          if (!seekCooldown && targetTime > 1.5 && drift > 1.5) {
+            lastSeekAtRef.current = Date.now();
+            player.seekTo(targetTime, true);
+          }
+          lastPlayAttemptAtRef.current = Date.now();
+          markRemoteAction(2500);
+          player.playVideo();
+        }
+        return;
       }
 
-      const state = nextRoom.playback_state;
-      const playerState = player.getPlayerState?.();
-
-      if (
-        state === "playing" &&
-        playerState !== window.YT.PlayerState.PLAYING &&
-        playerState !== window.YT.PlayerState.BUFFERING
-      ) {
-        isApplyingRemoteRef.current = true;
-        player.playVideo();
-
-        window.setTimeout(() => {
-          isApplyingRemoteRef.current = false;
-        }, 700);
-      } else if (
-        state !== "playing" &&
-        (playerState === window.YT.PlayerState.PLAYING ||
-          playerState === window.YT.PlayerState.BUFFERING)
-      ) {
-        isApplyingRemoteRef.current = true;
+      if (state !== "playing" && (isPlayingState || isBufferingState)) {
+        markRemoteAction(1500);
         player.pauseVideo();
+        return;
+      }
 
-        window.setTimeout(() => {
-          isApplyingRemoteRef.current = false;
-        }, 700);
+      // Only correct drift while actually playing (or when paused/forced),
+      // and never re-seek within the cooldown window while YouTube is buffering.
+      if (
+        !seekCooldown &&
+        !isBufferingState &&
+        ((force && drift > 1.5) ||
+          (state !== "playing" && drift > 1.5) ||
+          (isPlayingState && drift > 3.5))
+      ) {
+        markRemoteAction(2000);
+        lastSeekAtRef.current = Date.now();
+        player.seekTo(targetTime, true);
       }
     } catch (error) {
       console.error("Playback synchronization error:", error);
     }
-  }, []);
+  }, [markRemoteAction]);
 
   useEffect(() => {
     if (room && playerReady) syncPlayerToRoom(room, true);
@@ -353,10 +438,10 @@ export default function App() {
         onReady: () => {
           playerReadyRef.current = true;
           setPlayerReady(true);
-          if (roomRef.current) syncPlayerToRoom(roomRef.current, true);
         },
         onStateChange: (event) => {
-          if (!roomRef.current) return;
+          const currentRoom = roomRef.current;
+          if (!currentRoom) return;
 
           if (event.data === window.YT.PlayerState.PLAYING) {
             setDuration(event.target.getDuration?.() || 0);
@@ -364,13 +449,41 @@ export default function App() {
 
           if (event.data === window.YT.PlayerState.ENDED) {
             const endedId = event.target.getVideoData?.()?.video_id || "";
-            const sharedId = roomRef.current.current_video_id;
+            const sharedId = currentRoom.current_video_id;
 
             // Ignore a late ENDED event from the previous video after a remote
             // Next action, but advance once when the currently shared track ends.
             if (sharedId && endedId === sharedId && endedVideoRef.current !== sharedId) {
               endedVideoRef.current = sharedId;
-              playNext(sharedId);
+              playNextRef.current?.(sharedId);
+            }
+            return;
+          }
+
+          // Sync external/hardware play-pause (e.g., earphone buttons pausing the YouTube iframe directly)
+          if (
+            !isApplyingRemoteRef.current &&
+            Date.now() >= remoteActionUntilRef.current &&
+            Date.now() - lastSeekAtRef.current > 2500 &&
+            currentRoom.current_video_id
+          ) {
+            const activeId = event.target.getVideoData?.()?.video_id || "";
+            if (activeId && activeId !== currentRoom.current_video_id) return;
+
+            const cur = event.target.getCurrentTime?.() || 0;
+            const dur = event.target.getDuration?.() || 0;
+
+            if (
+              event.data === window.YT.PlayerState.PAUSED &&
+              currentRoom.playback_state === "playing" &&
+              !(dur > 0 && cur >= dur - 1.2)
+            ) {
+              roomControlRef.current?.("pause", cur);
+            } else if (
+              event.data === window.YT.PlayerState.PLAYING &&
+              currentRoom.playback_state !== "playing"
+            ) {
+              roomControlRef.current?.("play", cur);
             }
           }
         }
@@ -399,6 +512,8 @@ export default function App() {
       const player = playerRef.current;
       if (!player || !playerReadyRef.current || !roomRef.current?.current_video_id) return;
       const state = player.getPlayerState?.();
+      if (state !== window.YT.PlayerState.PLAYING) return;
+      if (Date.now() - lastSeekAtRef.current < 2000) return;
       const time = player.getCurrentTime?.() || 0;
       setCurrentTime(time);
       setDuration(player.getDuration?.() || 0);
@@ -417,20 +532,63 @@ export default function App() {
     progressRef.current = window.setInterval(() => {
       const player = playerRef.current;
       if (!player || !playerReadyRef.current) return;
-      setCurrentTime(player.getCurrentTime?.() || 0);
-      setDuration(player.getDuration?.() || 0);
+      const cur = player.getCurrentTime?.() || 0;
+      const dur = player.getDuration?.() || 0;
+      setCurrentTime(cur);
+      setDuration(dur);
       if (roomRef.current) syncPlayerToRoom(roomRef.current);
+      if (
+        "mediaSession" in navigator &&
+        typeof navigator.mediaSession.setPositionState === "function" &&
+        roomRef.current?.current_video_id &&
+        dur > 0
+      ) {
+        try {
+          navigator.mediaSession.setPositionState({
+            duration: dur,
+            playbackRate: 1,
+            position: Math.min(Math.max(0, cur), dur)
+          });
+        } catch { }
+      }
     }, 1000);
     return () => window.clearInterval(progressRef.current);
   }, [roomReady, syncPlayerToRoom]);
 
   const searchYouTube = async (event) => {
     event?.preventDefault();
-    if (!query.trim()) return;
-    if (!YOUTUBE_KEY) { setSearchError("YouTube search needs a YouTube Data API key. You can still add a video using its YouTube URL."); return; }
+    const trimmed = query.trim();
+    if (!trimmed) return;
+
+    const directId = videoIdFromUrl(trimmed);
+    if (directId) {
+      setSearching(true);
+      setSearchError("");
+      try {
+        let title = `YouTube video (${directId})`;
+        let thumbnail = `https://i.ytimg.com/vi/${directId}/mqdefault.jpg`;
+        if (YOUTUBE_KEY) {
+          try {
+            const response = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${directId}&key=${YOUTUBE_KEY}`);
+            const data = await response.json();
+            if (data.items?.[0]) {
+              title = data.items[0].snippet.title;
+              thumbnail = data.items[0].snippet.thumbnails?.medium?.url || thumbnail;
+            }
+          } catch { }
+        }
+        await addVideo({ video_id: directId, title, thumbnail });
+        setQuery("");
+      } finally {
+        setSearching(false);
+      }
+      return;
+    }
+
+    if (!YOUTUBE_KEY) { setSearchError("YouTube search needs a YouTube Data API key. You can still paste a YouTube URL here to add it directly."); return; }
     setSearching(true); setSearchError("");
     try {
-      const params = new URLSearchParams({ part: "snippet", type: "video", maxResults: "12", q: query.trim(), key: YOUTUBE_KEY, videoEmbeddable: "true" });
+      const params = new URLSearchParams({ part: "snippet", type: "video", maxResults: "12", q: trimmed, key: YOUTUBE_KEY, videoEmbeddable: "true" });
       const response = await fetch(`https://www.googleapis.com/youtube/v3/search?${params}`);
       const data = await response.json();
       if (!response.ok) throw new Error(data.error?.message || "YouTube search failed.");
@@ -463,23 +621,6 @@ export default function App() {
     setAddingId("");
   };
 
-  const addFromLink = async (event) => {
-    event.preventDefault();
-    const id = videoIdFromUrl(pasteUrl);
-    if (!id) { flash("Paste a valid YouTube URL or 11-character video ID."); return; }
-    let title = `YouTube video (${id})`;
-    let thumbnail = `https://i.ytimg.com/vi/${id}/mqdefault.jpg`;
-    if (YOUTUBE_KEY) {
-      try {
-        const response = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=snippet&id=${id}&key=${YOUTUBE_KEY}`);
-        const data = await response.json();
-        if (data.items?.[0]) { title = data.items[0].snippet.title; thumbnail = data.items[0].snippet.thumbnails?.medium?.url || thumbnail; }
-      } catch {}
-    }
-    await addVideo({ video_id: id, title, thumbnail });
-    setPasteUrl(""); setShowAddLink(false);
-  };
-
   const playNext = async (expectedVideoId = roomRef.current?.current_video_id) => {
     if (!supabase || !roomId || advancingRef.current) return;
 
@@ -505,13 +646,14 @@ export default function App() {
     }
   };
 
-  const roomControl = async (action, time) => {
+  const roomControl = useCallback(async (action, time) => {
     if (!supabase || !roomId || !roomRef.current?.current_video_id) return;
 
+    const prevRoom = roomRef.current;
     const player = playerRef.current;
     const currentPosition = Number.isFinite(time)
       ? Math.max(0, time)
-      : (player?.getCurrentTime?.() || Number(roomRef.current.current_time) || 0);
+      : (player?.getCurrentTime?.() || Number(prevRoom.current_time) || 0);
 
     const update = action === "play"
       ? { playback_state: "playing", current_time: currentPosition, updated_at: new Date().toISOString() }
@@ -523,28 +665,53 @@ export default function App() {
 
     if (!update) return;
 
+    // Apply locally immediately so earphone/hardware controls and UI stay snappy
+    // and the 1s sync loop never fights an in-flight Supabase update.
+    if (player && playerReadyRef.current) {
+      markRemoteAction(1500);
+      if (action === "seek") lastSeekAtRef.current = Date.now();
+      if (action === "play") lastPlayAttemptAtRef.current = Date.now();
+      try {
+        if (action === "play") player.playVideo?.();
+        else if (action === "pause") player.pauseVideo?.();
+        else if (action === "seek") player.seekTo?.(currentPosition, true);
+      } catch { }
+    }
+
+    const nextRoom = { ...prevRoom, ...update };
+    checkpointAnchorRef.current = {
+      signature: `${nextRoom.current_video_id}|${nextRoom.playback_state}|${Math.max(0, Number(nextRoom.current_time) || 0)}|${nextRoom.updated_at || ""}`,
+      baseTime: currentPosition,
+      anchoredAt: Date.now()
+    };
+    hasInitialSyncRef.current = true;
+    roomRef.current = nextRoom;
+    setRoom(nextRoom);
+
     // Every member writes the same shared room row. The room's Realtime event
-    // (and the local state update below) drives playback on every participant.
+    // drives playback on every participant.
     const { error } = await supabase
       .from("rooms")
       .update(update)
       .eq("id", roomId);
 
     if (error) {
+      roomRef.current = prevRoom;
+      setRoom(prevRoom);
       flash(`Playback update failed: ${error.message}`);
-      return;
     }
+  }, [roomId, markRemoteAction]);
 
-    // Update this tab immediately without requiring an UPDATE ... RETURNING
-    // response. The database row remains the shared source of truth.
-    const nextRoom = { ...roomRef.current, ...update };
-    roomRef.current = nextRoom;
-    setRoom(nextRoom);
-  };
+  roomControlRef.current = roomControl;
+  playNextRef.current = playNext;
 
   const removeQueueItem = async (item) => {
+    setQueue((prev) => prev.filter((queued) => queued.id !== item.id));
     const { error } = await supabase.from("queue_items").delete().eq("id", item.id);
-    if (error) flash(error.message);
+    if (error) {
+      flash(error.message);
+      await loadRoomData();
+    }
   };
 
   const reorderQueue = async (targetId) => {
@@ -599,6 +766,15 @@ export default function App() {
 
   const leaveRoom = async () => {
     if (supabase && myUserId) await supabase.from("room_members").delete().eq("room_id", roomId).eq("user_id", myUserId);
+    window.clearTimeout(remoteTimerRef.current);
+    isApplyingRemoteRef.current = false;
+    remoteActionUntilRef.current = 0;
+    lastLoadedVideoRef.current = "";
+    endedVideoRef.current = "";
+    lastSeekAtRef.current = 0;
+    lastPlayAttemptAtRef.current = 0;
+    checkpointAnchorRef.current = null;
+    hasInitialSyncRef.current = false;
     if (playerRef.current?.destroy) playerRef.current.destroy();
     playerRef.current = null; playerReadyRef.current = false; setPlayerReady(false);
     setRoomReady(false);
@@ -608,12 +784,43 @@ export default function App() {
     setChatMessages([]);
     setChatDraft("");
     setChatError("");
+    setChatOpen(false);
+    setUnreadCount(0);
+    seenMsgIdsRef.current.clear();
+    chatBootstrappedRef.current = false;
     setMyUserId("");
     history.replaceState({}, "", "/"); setRoomId("");
   };
 
   const currentTitle = room?.current_video_title || "Pick a song to get the room started";
   const isPlaying = room?.playback_state === "playing";
+
+  useEffect(() => {
+    if (!chatOpen) return;
+    setUnreadCount(0);
+    chatMessages.forEach((msg) => seenMsgIdsRef.current.add(msg.id));
+    if (chatListRef.current) {
+      chatListRef.current.scrollTop = chatListRef.current.scrollHeight;
+    }
+  }, [chatOpen, chatMessages]);
+
+  useEffect(() => {
+    if (!chatOpen) return;
+    const onPointerDown = (event) => {
+      if (chatWrapRef.current && !chatWrapRef.current.contains(event.target)) {
+        setChatOpen(false);
+      }
+    };
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") setChatOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [chatOpen]);
 
   useEffect(() => {
     if (!("mediaSession" in navigator)) return;
@@ -623,20 +830,30 @@ export default function App() {
       mediaSession.metadata = new window.MediaMetadata({
         title: currentTitle,
         artist: "TuneRoom",
-        album: `Room ${roomId}`
+        album: `Room ${roomId}`,
+        artwork: [
+          {
+            src: `https://i.ytimg.com/vi/${room.current_video_id}/hqdefault.jpg`,
+            sizes: "480x360",
+            type: "image/jpeg"
+          }
+        ]
       });
     } else {
       mediaSession.metadata = null;
     }
 
-    mediaSession.playbackState = isPlaying ? "playing" : "paused";
+    mediaSession.playbackState = room?.current_video_id
+      ? (isPlaying ? "playing" : "paused")
+      : "none";
 
     const handlers = {
-      play: () => roomControl("play"),
-      pause: () => roomControl("pause"),
-      nexttrack: () => playNext(roomRef.current?.current_video_id),
+      play: () => roomControlRef.current?.("play"),
+      pause: () => roomControlRef.current?.("pause"),
+      stop: () => roomControlRef.current?.("pause"),
+      nexttrack: () => playNextRef.current?.(roomRef.current?.current_video_id),
       seekto: (event) => {
-        if (Number.isFinite(event.seekTime)) roomControl("seek", event.seekTime);
+        if (Number.isFinite(event.seekTime)) roomControlRef.current?.("seek", event.seekTime);
       }
     };
 
@@ -652,7 +869,7 @@ export default function App() {
       for (const action of Object.keys(handlers)) {
         try {
           mediaSession.setActionHandler(action, null);
-        } catch {}
+        } catch { }
       }
     };
   }, [roomId, room?.current_video_id, currentTitle, isPlaying]);
@@ -661,32 +878,35 @@ export default function App() {
     return (
       <main className="landing">
         <div className="landing-glow" />
-        <div className="brand"><span className="brand-icon"><Headphones size={22} /></span><span>TuneRoom</span><span className="version-tag">2.0</span></div>
+        <div className="brand"><span className="brand-icon"><Headphones size={22} /></span><span>TuneRoom</span></div>
         <section className="join-card">
           <div className="eyebrow"><Radio size={14} /> YOUR PRIVATE LISTENING ROOM</div>
           <h1>Good music.<br /><em>Better together.</em></h1>
           <p className="landing-copy">Create a room, invite your friends, and build one shared YouTube queue. Anyone can be the DJ's music scout.</p>
           <label className="field-label">YOUR NAME</label>
           <input className="text-input" value={nameDraft} onChange={(e) => setNameDraft(e.target.value)} placeholder="What should friends call you?" maxLength={24} />
-          <label className="field-label">YOUR AVATAR</label>
-          <div className="avatar-picker">{AVATARS.map((avatar) => <button type="button" key={avatar} className={avatarDraft === avatar ? "avatar-choice selected" : "avatar-choice"} onClick={() => setAvatarDraft(avatar)}>{avatar}</button>)}</div>
           <label className="field-label" htmlFor="roomcode">ROOM CODE <span>Optional — leave empty to create a room</span></label>
           <input id="roomcode" className="text-input room-input" value={roomId} onChange={(e) => setRoomId(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12))} placeholder="Enter a friend's code" maxLength={12} />
           {roomError && <div className="error-box">{roomError}</div>}
-          <button className="primary-btn join-btn" onClick={() => joinOrCreateRoom(false)}>Join room <span>→</span></button>
-          <div className="or-line"><span>OR</span></div>
-          <button className="secondary-btn" onClick={() => joinOrCreateRoom(true)}>Create a new room</button>
-          <div className="landing-foot"><span><Users size={14} /> Up to your crew</span><span><Youtube size={14} /> Powered by YouTube</span></div>
+          <div className="landing-actions">
+            <button className="primary-btn join-btn" onClick={() => joinOrCreateRoom(false)}>
+              <span>Join room</span>
+              <ArrowRight size={16} />
+            </button>
+            <button className="secondary-btn" onClick={() => joinOrCreateRoom(true)}>Create room</button>
+          </div>
         </section>
         <p className="fine-print">Guest sign-in · Shared queue · Everyone controls playback</p>
       </main>
     );
   }
 
+  const isDirectLink = Boolean(videoIdFromUrl(query));
+
   return (
     <main className="app-shell">
       <header className="topbar">
-        <a className="brand" href="/" onClick={(e) => { e.preventDefault(); leaveRoom(); }}><span className="brand-icon"><Headphones size={20} /></span><span>TuneRoom</span><span className="version-tag">2.0</span></a>
+        <a className="brand" href="/" onClick={(e) => { e.preventDefault(); leaveRoom(); }}><span className="brand-icon"><Headphones size={20} /></span><span>TuneRoom</span></a>
         <div className="room-pill"><span className="live-dot" /> ROOM <b>{roomId}</b></div>
         <div className="top-actions">
           <div className="header-friends" aria-label={`${members.length} friends in this room, ${onlineMembers.length} online`}>
@@ -716,7 +936,125 @@ export default function App() {
             {copied ? <Check size={16} /> : <Copy size={16} />}
             <span className="share-label">{copied ? "Copied!" : "Invite friends"}</span>
           </button>
-          <button className="icon-btn leave-btn" title="Leave room" onClick={leaveRoom}><LogOut size={16}/></button>
+          <div className="chat-trigger-wrap" ref={chatWrapRef}>
+            <button
+              type="button"
+              className={`icon-btn chat-trigger-btn ${chatOpen ? "active" : ""}`}
+              title="Room conversation"
+              aria-label="Room conversation"
+              aria-expanded={chatOpen}
+              onClick={() => setChatOpen((prev) => !prev)}
+            >
+              <MessageCircle size={16} />
+              {unreadCount > 0 && (
+                <span className="chat-badge" aria-label={`${unreadCount} unread messages`}>
+                  {unreadCount > 99 ? "99+" : unreadCount}
+                </span>
+              )}
+            </button>
+
+            {chatOpen && (
+              <section className="chat-popup" role="dialog" aria-label="Room conversation">
+                <div className="chat-header">
+                  <div>
+                    <div className="section-kicker">ROOM CONVERSATION</div>
+                    <h2>
+                      <Users size={16} />
+                      Temporary chat
+                    </h2>
+                  </div>
+
+                  <div className="chat-header-right">
+                    <span className="chat-expiry">
+                      <Clock3 size={12} />
+                      Session only
+                    </span>
+                    <button
+                      type="button"
+                      className="chat-close-btn"
+                      aria-label="Close chat"
+                      onClick={() => setChatOpen(false)}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="chat-messages" ref={chatListRef}>
+                  {chatMessages.length === 0 ? (
+                    <div className="chat-empty">
+                      <div className="chat-empty-icon">
+                        <Radio size={20} />
+                      </div>
+                      <b>No messages yet</b>
+                      <p>Say hello to your listening crew.</p>
+                    </div>
+                  ) : (
+                    chatMessages.map((message) => {
+                      const mine = message.user_id === myUserId;
+
+                      return (
+                        <div
+                          key={message.id}
+                          className={mine ? "chat-message mine" : "chat-message"}
+                        >
+                          {!mine && (
+                            <span className="chat-sender">
+                              {message.display_name}
+                            </span>
+                          )}
+
+                          <div className="chat-bubble">
+                            {message.body}
+                          </div>
+
+                          <span className="chat-time">
+                            {new Date(message.created_at).toLocaleTimeString([], {
+                              hour: "2-digit",
+                              minute: "2-digit"
+                            })}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {chatError && (
+                  <p className="chat-error">{chatError}</p>
+                )}
+
+                <form className="chat-form" onSubmit={sendChatMessage}>
+                  <input
+                    value={chatDraft}
+                    onChange={(event) => setChatDraft(event.target.value)}
+                    placeholder="Message your friends..."
+                    maxLength={1000}
+                    aria-label="Chat message"
+                  />
+
+                  <button
+                    type="submit"
+                    disabled={!chatDraft.trim() || chatSending}
+                    aria-label="Send message"
+                  >
+                    {chatSending ? (
+                      <Loader2 size={16} className="spin" />
+                    ) : (
+                      <Send size={15} />
+                    )}
+                  </button>
+                </form>
+
+                <div className="chat-footnote">
+                  <Clock3 size={11} />
+                  Messages disappear when everyone leaves.
+                </div>
+              </section>
+            )}
+          </div>
+          <SunMoonThemeToggle size={36} duration={1740} />
+          <button className="icon-btn leave-btn" title="Leave room" onClick={leaveRoom}><LogOut size={16} /></button>
         </div>
       </header>
 
@@ -724,15 +1062,15 @@ export default function App() {
         <section className="main-column">
           <div className="now-playing-head">
             <div><div className="section-kicker"><span className="live-dot" /> NOW PLAYING</div><h1>{currentTitle}</h1><p>Everyone in this room can control playback and the shared queue.</p></div>
-            <div className="host-chip">{isHost ? <><Crown size={14}/> HOST</> : <><Users size={14}/> MEMBER</>}</div>
+            <div className="host-chip">{isHost ? <><Crown size={14} /> HOST</> : <><Users size={14} /> MEMBER</>}</div>
           </div>
           <div className="player-frame">
             <div id="youtube-player" />
             {!room?.current_video_id && <div className="player-empty"><div className="empty-disc"><Music2 size={30} /></div><h3>Your room is ready</h3><p>Search for a song or paste a YouTube link. Anyone in the room can start the queue.</p></div>}
-            {room?.current_video_id && !playerReady && <div className="player-loading"><Loader2 className="spin" size={24}/><span>Connecting to YouTube player…</span></div>}
+            {room?.current_video_id && !playerReady && <div className="player-loading"><Loader2 className="spin" size={24} /><span>Connecting to YouTube player…</span></div>}
           </div>
           <div className="player-toolbar">
-            <div className="track-state"><span className={isPlaying ? "equalizer active" : "equalizer"}><i/><i/><i/><i/></span><span>{isPlaying ? "Playing for everyone" : "Paused for everyone"}</span></div>
+            <div className="track-state"><span className={isPlaying ? "equalizer active" : "equalizer"}><i /><i /><i /><i /></span><span>{isPlaying ? "Playing for everyone" : "Paused for everyone"}</span></div>
             <div className="transport">
               <button title="Play" disabled={!room?.current_video_id} onClick={() => roomControl("play")}><Play size={17} fill="currentColor" /></button>
               <button title="Pause" disabled={!room?.current_video_id} onClick={() => roomControl("pause")}><Pause size={17} fill="currentColor" /></button>
@@ -741,10 +1079,12 @@ export default function App() {
           </div>
           <div className="timeline">
             <span>{formatTime(currentTime)}</span>
-            <input aria-label="Playback position" type="range" min="0" max={Math.max(1, duration)} value={Math.min(currentTime, duration || 0)} disabled={!duration} onChange={(e) => setCurrentTime(Number(e.target.value))} onMouseUp={(e) => roomControl("seek", Number(e.currentTarget.value))} onTouchEnd={(e) => roomControl("seek", Number(e.currentTarget.value))}/>
+            <input aria-label="Playback position" type="range" min="0" max={Math.max(1, duration)} value={Math.min(currentTime, duration || 0)} disabled={!duration} onChange={(e) => setCurrentTime(Number(e.target.value))} onMouseUp={(e) => roomControl("seek", Number(e.currentTarget.value))} onTouchEnd={(e) => roomControl("seek", Number(e.currentTarget.value))} />
             <span>{formatTime(duration)}</span>
           </div>
+        </section>
 
+        <aside className="side-column">
           <section className="search-section">
             <div className="section-heading">
               <div>
@@ -753,137 +1093,55 @@ export default function App() {
               </div>
 
               <span className="youtube-label">
-                <Youtube size={17} /> YouTube
+                <Youtube size={16} /> YouTube
               </span>
             </div>
             <form className="search-form" onSubmit={searchYouTube}>
-              <Search size={19} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search songs, artists, videos..." />
-              <button type="submit" disabled={searching}>{searching ? <Loader2 className="spin" size={18} /> : "Search"}</button>
-            </form>
-            {searchError && <p className="search-message">{searchError}</p>}
-            {results.length > 0 && <div className="results-list">{results.map((video) => <div className="video-result" key={video.video_id}>
-              <img src={video.thumbnail} alt="" /><div className="video-meta"><b>{video.title}</b><span>{video.channel}</span></div>
-              <button className="add-btn" disabled={addingId === video.video_id} onClick={() => addVideo(video)}>{addingId === video.video_id ? <Loader2 className="spin" size={17}/> : <Plus size={18}/>}<span>Add</span></button>
-            </div>)}</div>}
-            <button className="link-add-toggle" onClick={() => setShowAddLink(!showAddLink)}><Link2 size={15} /> Add using a YouTube link instead</button>
-            {showAddLink && <form className="link-form" onSubmit={addFromLink}><input value={pasteUrl} onChange={(e) => setPasteUrl(e.target.value)} placeholder="Paste a YouTube video URL" /><button type="submit"><Plus size={16}/> Add</button></form>}
-          </section>
-        </section>
-
-        <aside className="side-column">
-
-          <section className="chat-panel">
-            <div className="chat-header">
-              <div>
-                <div className="section-kicker">ROOM CONVERSATION</div>
-                <h2>
-                  <Users size={18} />
-                  Temporary chat
-                </h2>
-              </div>
-
-              <span className="chat-expiry">
-                <Clock3 size={13} />
-                Session only
-              </span>
-            </div>
-
-            <div className="chat-messages">
-              {chatMessages.length === 0 ? (
-                <div className="chat-empty">
-                  <div className="chat-empty-icon">
-                    <Radio size={22} />
-                  </div>
-                  <b>No messages yet</b>
-                  <p>Say hello to your listening crew.</p>
-                </div>
-              ) : (
-                chatMessages.map((message) => {
-                  const mine = message.user_id === myUserId;
-
-                  return (
-                    <div
-                      key={message.id}
-                      className={mine ? "chat-message mine" : "chat-message"}
-                    >
-                      {!mine && (
-                        <span className="chat-sender">
-                          {message.display_name}
-                        </span>
-                      )}
-
-                      <div className="chat-bubble">
-                        {message.body}
-                      </div>
-
-                      <span className="chat-time">
-                        {new Date(message.created_at).toLocaleTimeString([], {
-                          hour: "2-digit",
-                          minute: "2-digit"
-                        })}
-                      </span>
-                    </div>
-                  );
-                })
-              )}
-
-            </div>
-
-            {chatError && (
-              <p className="chat-error">{chatError}</p>
-            )}
-
-            <form className="chat-form" onSubmit={sendChatMessage}>
-              <input
-                value={chatDraft}
-                onChange={(event) => setChatDraft(event.target.value)}
-                placeholder="Message your friends..."
-                maxLength={1000}
-                aria-label="Chat message"
-              />
-
-              <button
-                type="submit"
-                disabled={!chatDraft.trim() || chatSending}
-                aria-label="Send message"
-              >
-                {chatSending ? (
-                  <Loader2 size={17} className="spin" />
-                ) : (
-                  <Plus size={18} />
-                )}
+              <Search size={17} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search songs or paste a YouTube link..." />
+              <button type="submit" disabled={searching}>
+                {searching ? <Loader2 className="spin" size={16} /> : isDirectLink ? <><Plus size={15} /> Add</> : "Search"}
               </button>
             </form>
-
-            <div className="chat-footnote">
-              <Clock3 size={12} />
-              Messages disappear when everyone leaves.
-            </div>
+            {searchError && <p className="search-message">{searchError}</p>}
+            {results.length > 0 && (
+              <>
+                <div className="results-header">
+                  <span>{results.length} RESULTS</span>
+                  <button type="button" className="results-clear-btn" onClick={() => setResults([])}>
+                    <X size={12} /> Clear
+                  </button>
+                </div>
+                <div className="results-list">{results.map((video) => <div className="video-result" key={video.video_id}>
+                  <img src={video.thumbnail} alt="" /><div className="video-meta"><b>{video.title}</b><span>{video.channel}</span></div>
+                  <button className="add-btn" disabled={addingId === video.video_id} onClick={() => addVideo(video)}>{addingId === video.video_id ? <Loader2 className="spin" size={16} /> : <Plus size={16} />}<span>Add</span></button>
+                </div>)}</div>
+              </>
+            )}
           </section>
 
           <aside className="queue-panel">
-            <div className="queue-header"><div><div className="section-kicker">THE ROOM PLAYLIST</div><h2><ListMusic size={20}/> Up next <span>{queue.length}</span></h2></div><div className="queue-note">Everyone can edit</div></div>
+            <div className="queue-header"><div><div className="section-kicker">THE ROOM PLAYLIST</div><h2><ListMusic size={20} /> Up next <span>{queue.length}</span></h2></div><div className="queue-note">Everyone can edit</div></div>
             <div className="current-card">
-              <div className="current-thumb">{room?.current_video_id ? <img src={`https://i.ytimg.com/vi/${room.current_video_id}/mqdefault.jpg`} alt="" /> : <Music2 size={25}/>}<span className="current-tag">NOW</span></div>
+              <div className="current-thumb">{room?.current_video_id ? <img src={`https://i.ytimg.com/vi/${room.current_video_id}/mqdefault.jpg`} alt="" /> : <Music2 size={25} />}<span className="current-tag">NOW</span></div>
               <div className="current-meta"><b>{currentTitle}</b><span>{room?.current_video_id ? (isPlaying ? "Playing in this room" : "Paused") : "Waiting for the first song"}</span></div>
             </div>
             <div className="queue-list">
-              {queue.length === 0 ? <div className="queue-empty"><div className="queue-empty-icon"><Music2 size={22}/></div><b>The queue is wide open</b><p>Search YouTube and add a song. Your friends can add theirs too.</p></div> :
+              {queue.length === 0 ? <div className="queue-empty"><div className="queue-empty-icon"><Music2 size={22} /></div><b>The queue is wide open</b><p>Search YouTube and add a song. Your friends can add theirs too.</p></div> :
                 queue.map((item, index) => <div className={`queue-item ${draggedId === item.id ? "dragging" : ""}`} key={item.id}
                   draggable={true} onDragStart={() => setDraggedId(item.id)} onDragOver={(e) => e.preventDefault()} onDrop={() => reorderQueue(item.id)} onDragEnd={() => setDraggedId("")}>
-                  <GripVertical size={14} className="drag-handle"/>
+                  <GripVertical size={14} className="drag-handle" />
                   <img src={item.thumbnail || `https://i.ytimg.com/vi/${item.video_id}/default.jpg`} alt="" />
                   <div className="queue-item-meta"><b>{item.title}</b><span>Added by {item.added_by || "a friend"}</span></div>
-                  <button className="remove-btn" title="Remove from queue" onClick={() => removeQueueItem(item)}><X size={16}/></button>
+                  <button className="remove-btn" title="Remove from queue" onClick={() => removeQueueItem(item)}><X size={16} /></button>
                 </div>)
               }
             </div>
-            <div className="queue-footer"><ShieldCheck size={15}/><span>Everyone can add, remove, reorder, and control playback.</span></div>
+            <div className="queue-footer"><ShieldCheck size={15} /><span>Everyone can add, remove, reorder, and control playback.</span></div>
           </aside>
         </aside>
       </div>
       {notice && <div className="toast">{notice}</div>}
-      <footer className="app-footer"><span>TuneRoom 2.0</span><span>Listen together, from anywhere.</span><span>Video playback by YouTube</span></footer>
+      <footer className="app-footer"><span>TuneRoom</span><span>Listen together, from anywhere.</span><span>Developed by Amar</span></footer>
     </main>
   );
 }
