@@ -730,6 +730,17 @@ button:disabled {
   color: var(--text-accent-bright);
 }
 
+.transport .mute-btn.muted {
+  background: var(--bg-error);
+  border-color: var(--border-error);
+  color: var(--text-danger);
+}
+
+.transport .mute-btn.muted:hover {
+  border-color: var(--text-danger);
+  color: var(--text-danger);
+}
+
 .timeline {
   display: flex;
   align-items: center;

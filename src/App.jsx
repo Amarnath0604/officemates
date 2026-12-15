@@ -8,7 +8,7 @@ import React, {
 
 import { createClient } from "@supabase/supabase-js";
 import {
-  Search, Plus, Play, Pause, SkipForward, Users, Copy, Check,
+  Search, Plus, Play, Pause, SkipForward, Volume2, VolumeX, Users, Copy, Check,
   Music2, Youtube, X, Radio, Headphones, ListMusic, Loader2,
   Crown, GripVertical, ShieldCheck, Clock3, LogOut, MessageCircle, Send, ArrowRight
 } from "lucide-react";
@@ -70,6 +70,8 @@ export default function App() {
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [playerReady, setPlayerReady] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const mutedRef = useRef(false);
   const playerRef = useRef(null);
   const playerReadyRef = useRef(false);
   const channelRef = useRef(null);
@@ -110,6 +112,16 @@ export default function App() {
 
   useEffect(() => { roomRef.current = room; }, [room]);
   useEffect(() => { chatOpenRef.current = chatOpen; }, [chatOpen]);
+  useEffect(() => { mutedRef.current = muted; }, [muted]);
+
+  useEffect(() => {
+    const player = playerRef.current;
+    if (!player || !playerReady) return;
+    try {
+      if (muted) player.mute?.();
+      else player.unMute?.();
+    } catch { }
+  }, [muted, playerReady]);
 
   const markRemoteAction = useCallback((ms = 1200) => {
     isApplyingRemoteRef.current = true;
@@ -368,6 +380,8 @@ export default function App() {
           } else {
             player.cueVideoById(nextRoom.current_video_id, targetTime);
           }
+          if (mutedRef.current) player.mute?.();
+          else player.unMute?.();
         }
         return;
       }
@@ -435,8 +449,12 @@ export default function App() {
       videoId: roomRef.current?.current_video_id || undefined,
       playerVars: { autoplay: 0, controls: 0, rel: 0, modestbranding: 1, playsinline: 1, disablekb: 1 },
       events: {
-        onReady: () => {
+        onReady: (event) => {
           playerReadyRef.current = true;
+          try {
+            if (mutedRef.current) event.target.mute?.();
+            else event.target.unMute?.();
+          } catch { }
           setPlayerReady(true);
         },
         onStateChange: (event) => {
@@ -445,6 +463,9 @@ export default function App() {
 
           if (event.data === window.YT.PlayerState.PLAYING) {
             setDuration(event.target.getDuration?.() || 0);
+            try {
+              if (mutedRef.current && !event.target.isMuted?.()) event.target.mute?.();
+            } catch { }
           }
 
           if (event.data === window.YT.PlayerState.ENDED) {
@@ -764,6 +785,20 @@ export default function App() {
     setCopied(true); window.setTimeout(() => setCopied(false), 1800);
   };
 
+  const toggleMute = () => {
+    const nextMuted = !mutedRef.current;
+    mutedRef.current = nextMuted;
+    setMuted(nextMuted);
+    const player = playerRef.current;
+    if (player && playerReadyRef.current) {
+      try {
+        if (nextMuted) player.mute?.();
+        else player.unMute?.();
+      } catch { }
+    }
+    flash(nextMuted ? "Muted for you — room keeps playing" : "Audio unmuted");
+  };
+
   const leaveRoom = async () => {
     if (supabase && myUserId) await supabase.from("room_members").delete().eq("room_id", roomId).eq("user_id", myUserId);
     window.clearTimeout(remoteTimerRef.current);
@@ -786,6 +821,8 @@ export default function App() {
     setChatError("");
     setChatOpen(false);
     setUnreadCount(0);
+    setMuted(false);
+    mutedRef.current = false;
     seenMsgIdsRef.current.clear();
     chatBootstrappedRef.current = false;
     setMyUserId("");
@@ -1070,10 +1107,27 @@ export default function App() {
             {room?.current_video_id && !playerReady && <div className="player-loading"><Loader2 className="spin" size={24} /><span>Connecting to YouTube player…</span></div>}
           </div>
           <div className="player-toolbar">
-            <div className="track-state"><span className={isPlaying ? "equalizer active" : "equalizer"}><i /><i /><i /><i /></span><span>{isPlaying ? "Playing for everyone" : "Paused for everyone"}</span></div>
+            <div className="track-state">
+              <span className={isPlaying ? "equalizer active" : "equalizer"}><i /><i /><i /><i /></span>
+              <span>
+                {isPlaying
+                  ? (muted ? "Playing for room · Muted for you" : "Playing for everyone")
+                  : (muted ? "Paused · Muted for you" : "Paused for everyone")}
+              </span>
+            </div>
             <div className="transport">
               <button title="Play" disabled={!room?.current_video_id} onClick={() => roomControl("play")}><Play size={17} fill="currentColor" /></button>
               <button title="Pause" disabled={!room?.current_video_id} onClick={() => roomControl("pause")}><Pause size={17} fill="currentColor" /></button>
+              <button
+                type="button"
+                className={`mute-btn ${muted ? "muted" : ""}`}
+                title={muted ? "Unmute for me" : "Mute for me (room keeps playing)"}
+                aria-label={muted ? "Unmute my audio" : "Mute my audio"}
+                aria-pressed={muted}
+                onClick={toggleMute}
+              >
+                {muted ? <VolumeX size={17} /> : <Volume2 size={17} />}
+              </button>
               <button className="next-btn" title="Play next" disabled={!queue.length && !room?.current_video_id} onClick={() => playNext(room?.current_video_id)}><SkipForward size={17} fill="currentColor" /></button>
             </div>
           </div>
