@@ -73,9 +73,19 @@ export default function App() {
   const [playerReady, setPlayerReady] = useState(false);
   const [ytApiReady, setYtApiReady] = useState(() => Boolean(typeof window !== "undefined" && window.YT?.Player));
   const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(() => {
+    try {
+      const saved = localStorage.getItem("tuneroom-volume");
+      const parsed = saved === null ? 100 : Number(saved);
+      return Number.isFinite(parsed) ? Math.min(100, Math.max(0, parsed)) : 100;
+    } catch {
+      return 100;
+    }
+  });
   const [localPaused, setLocalPaused] = useState(false);
   const [legalTab, setLegalTab] = useState("");
   const mutedRef = useRef(false);
+  const volumeRef = useRef(volume);
   const localPausedRef = useRef(false);
   const playerContainerRef = useRef(null);
   const playerRef = useRef(null);
@@ -121,16 +131,18 @@ export default function App() {
   useEffect(() => { roomRef.current = room; }, [room]);
   useEffect(() => { chatOpenRef.current = chatOpen; }, [chatOpen]);
   useEffect(() => { mutedRef.current = muted; }, [muted]);
+  useEffect(() => { volumeRef.current = volume; }, [volume]);
   useEffect(() => { localPausedRef.current = localPaused; }, [localPaused]);
 
   useEffect(() => {
     const player = playerRef.current;
     if (!player || !playerReady) return;
     try {
-      if (muted) player.mute?.();
+      player.setVolume?.(volume);
+      if (muted || volume === 0) player.mute?.();
       else player.unMute?.();
     } catch { }
-  }, [muted, playerReady]);
+  }, [muted, volume, playerReady]);
 
   const markRemoteAction = useCallback((ms = 1200) => {
     isApplyingRemoteRef.current = true;
@@ -396,8 +408,9 @@ export default function App() {
           } else {
             player.cueVideoById(nextRoom.current_video_id, targetTime);
           }
-          if (mutedRef.current) player.mute?.();
+          if (mutedRef.current || volumeRef.current === 0) player.mute?.();
           else player.unMute?.();
+          player.setVolume?.(volumeRef.current);
         }
         return;
       }
@@ -493,7 +506,8 @@ export default function App() {
         onReady: (event) => {
           playerReadyRef.current = true;
           try {
-            if (mutedRef.current) event.target.mute?.();
+            event.target.setVolume?.(volumeRef.current);
+            if (mutedRef.current || volumeRef.current === 0) event.target.mute?.();
             else event.target.unMute?.();
           } catch { }
           setPlayerReady(true);
@@ -895,17 +909,45 @@ export default function App() {
   };
 
   const toggleMute = () => {
-    const nextMuted = !mutedRef.current;
+    const nextMuted = !(mutedRef.current || volumeRef.current === 0);
     mutedRef.current = nextMuted;
     setMuted(nextMuted);
+
+    let nextVolume = volumeRef.current;
+    if (!nextMuted && nextVolume === 0) {
+      nextVolume = 70;
+      volumeRef.current = nextVolume;
+      setVolume(nextVolume);
+      try { localStorage.setItem("tuneroom-volume", String(nextVolume)); } catch { }
+    }
+
     const player = playerRef.current;
     if (player && playerReadyRef.current) {
       try {
+        player.setVolume?.(nextVolume);
         if (nextMuted) player.mute?.();
         else player.unMute?.();
       } catch { }
     }
     flash(nextMuted ? "Muted for you — room keeps playing" : "Audio unmuted");
+  };
+
+  const handleVolumeChange = (nextValue) => {
+    const clamped = Math.min(100, Math.max(0, Math.round(Number(nextValue) || 0)));
+    volumeRef.current = clamped;
+    setVolume(clamped);
+    const shouldMute = clamped === 0;
+    mutedRef.current = shouldMute;
+    setMuted(shouldMute);
+    try { localStorage.setItem("tuneroom-volume", String(clamped)); } catch { }
+    const player = playerRef.current;
+    if (player && playerReadyRef.current) {
+      try {
+        player.setVolume?.(clamped);
+        if (shouldMute) player.mute?.();
+        else player.unMute?.();
+      } catch { }
+    }
   };
 
   const leaveRoom = async () => {
@@ -1276,16 +1318,28 @@ export default function App() {
                 <Play size={17} fill="currentColor" />
               </button>
               <button type="button" title="Pause" aria-label="Pause for everyone" disabled={!room?.current_video_id} onClick={() => roomControl("pause")}><Pause size={17} fill="currentColor" /></button>
-              <button
-                type="button"
-                className={`mute-btn ${muted ? "muted" : ""}`}
-                title={muted ? "Unmute for me" : "Mute for me (room keeps playing)"}
-                aria-label={muted ? "Unmute my audio" : "Mute my audio"}
-                aria-pressed={muted}
-                onClick={toggleMute}
-              >
-                {muted ? <VolumeX size={17} /> : <Volume2 size={17} />}
-              </button>
+              <div className="volume-control">
+                <button
+                  type="button"
+                  className={`mute-btn ${muted || volume === 0 ? "muted" : ""}`}
+                  title={muted || volume === 0 ? "Unmute for me" : "Mute for me (room keeps playing)"}
+                  aria-label={muted || volume === 0 ? "Unmute my audio" : "Mute my audio"}
+                  aria-pressed={muted || volume === 0}
+                  onClick={toggleMute}
+                >
+                  {muted || volume === 0 ? <VolumeX size={17} /> : <Volume2 size={17} />}
+                </button>
+                <input
+                  type="range"
+                  className="volume-slider"
+                  min="0"
+                  max="100"
+                  value={muted ? 0 : volume}
+                  aria-label="My volume"
+                  title={`My volume: ${muted ? 0 : volume}%`}
+                  onChange={(e) => handleVolumeChange(e.target.value)}
+                />
+              </div>
               <button type="button" className="next-btn" title="Play next" aria-label="Play next song" disabled={!queue.length && !room?.current_video_id} onClick={() => playNext(room?.current_video_id)}><SkipForward size={17} fill="currentColor" /></button>
             </div>
           </div>

@@ -779,6 +779,18 @@ button:disabled {
   color: var(--text-danger);
 }
 
+.volume-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.volume-slider {
+  width: 72px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .timeline {
   display: flex;
   align-items: center;
@@ -1741,6 +1753,10 @@ input:focus-visible {
 
   .share-label {
     display: none;
+  }
+
+  .volume-slider {
+    width: 52px;
   }
 }
 
