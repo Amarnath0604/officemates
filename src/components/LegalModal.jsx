@@ -84,9 +84,17 @@ export function LegalModal({ tab, onTabChange, onClose }) {
 
               <h3>2. Analytics &amp; Cookies</h3>
               <p>
-                TuneRoom does not run advertising trackers or third-party web analytics scripts, and
-                does not set first-party marketing cookies. Essential browser storage is used only to
-                keep your guest session, display name, and light/dark theme working.
+                TuneRoom uses Google Tag Manager / Google Analytics (<code>GTM-NTMZ525R</code>) to
+                understand basic site visits and usage. Google may set analytics cookies or collect
+                anonymized usage data under{" "}
+                <a
+                  href="https://policies.google.com/privacy"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Google&apos;s Privacy Policy
+                </a>. Essential browser storage is used to keep your guest session, display name,
+                theme, and volume working.
               </p>
 
               <h3>3. Third-Party Embeds &amp; Services</h3>
