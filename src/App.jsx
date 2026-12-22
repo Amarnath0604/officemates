@@ -8,9 +8,9 @@ import React, {
 
 import { createClient } from "@supabase/supabase-js";
 import {
-  Search, Plus, Play, Pause, SkipForward, Volume2, VolumeX, Users, Copy, Check,
+  Search, Plus, Play, Pause, SkipForward, Users, Copy, Check,
   Music2, Youtube, X, Radio, Headphones, ListMusic, Loader2,
-  Crown, GripVertical, ShieldCheck, Clock3, LogOut, MessageCircle, Send, ArrowRight
+  Crown, GripVertical, ShieldCheck, Clock3, LogOut, MessageCircle, Send, ArrowRight, Tv
 } from "lucide-react";
 import {
   SunMoonThemeToggle,
@@ -18,6 +18,7 @@ import {
   getInitialTheme
 } from "./components/SunMoonThemeToggle";
 import { LegalModal } from "./components/LegalModal";
+import { AudioPlayerCard } from "./components/AudioPlayerCard";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -63,10 +64,15 @@ const playlistIdFromUrl = (value) => {
 };
 const MAX_PLAYLIST_IMPORT = 12;
 const MAX_YT_PLAYLIST_IMPORT = 25;
-const formatTime = (seconds = 0) => {
-  const value = Math.max(0, Math.floor(Number(seconds) || 0));
-  return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
-};
+const trackCacheKey = (title = "", artist = "") =>
+  `${title} ${artist}`
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\[[^\]]*\]/g, " ")
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180);
 
 export default function App() {
   const [roomId, setRoomId] = useState(new URLSearchParams(location.search).get("room") || "");
@@ -107,6 +113,13 @@ export default function App() {
       return Number.isFinite(parsed) ? Math.min(100, Math.max(0, parsed)) : 100;
     } catch {
       return 100;
+    }
+  });
+  const [mediaMode, setMediaMode] = useState(() => {
+    try {
+      return localStorage.getItem("tuneroom-media-mode") === "audio" ? "audio" : "video";
+    } catch {
+      return "video";
     }
   });
   const [localPaused, setLocalPaused] = useState(false);
@@ -522,11 +535,12 @@ export default function App() {
       videoId: initialVideoId,
       playerVars: {
         autoplay: 0,
-        controls: 0,
+        controls: 1,
+        fs: 1,
         rel: 0,
         modestbranding: 1,
         playsinline: 1,
-        disablekb: 1,
+        disablekb: 0,
         origin: window.location.origin
       },
       events: {
@@ -815,42 +829,99 @@ export default function App() {
       ].filter(Boolean));
       let nextPosition = queue.length ? Math.max(...queue.map((item) => Number(item.position) || 0)) + 1 : 1;
       let addedCount = 0;
+      let cachedHits = 0;
+
+      // Batch-read previously matched songs from Supabase track_cache (0 YouTube quota).
+      const keys = tracks.map((t) => trackCacheKey(t.title, t.artist)).filter(Boolean);
+      const cacheMap = new Map();
+      let cacheAvailable = false;
+      if (supabase && keys.length > 0) {
+        const { data: cachedRows, error: cacheError } = await supabase
+          .from("track_cache")
+          .select("cache_key, video_id, title, thumbnail")
+          .in("cache_key", keys);
+        if (!cacheError && Array.isArray(cachedRows)) {
+          cacheAvailable = true;
+          for (const row of cachedRows) {
+            cacheMap.set(row.cache_key, row);
+          }
+        }
+      }
 
       for (let i = 0; i < tracks.length; i += 1) {
         const track = tracks[i];
-        setImportStatus(`Matching ${i + 1}/${tracks.length}: ${track.title}`);
+        const cacheKey = trackCacheKey(track.title, track.artist);
+        const cached = cacheKey ? cacheMap.get(cacheKey) : null;
+
+        setImportStatus(
+          cached
+            ? `Loading cached ${i + 1}/${tracks.length}: ${track.title}`
+            : `Matching ${i + 1}/${tracks.length}: ${track.title}`
+        );
 
         try {
-          const params = new URLSearchParams({
-            part: "snippet",
-            type: "video",
-            videoCategoryId: "10",
-            videoEmbeddable: "true",
-            maxResults: "1",
-            q: `${track.title} ${track.artist}`.trim(),
-            key: YOUTUBE_KEY
-          });
-          const ytRes = await fetch(`https://www.googleapis.com/youtube/v3/search?${params}`);
-          const ytData = await ytRes.json();
-          if (!ytRes.ok) {
-            if (ytRes.status === 403) {
-              throw new Error(ytData?.error?.message || "YouTube API quota exceeded.");
+          let videoId = cached?.video_id || "";
+          let videoTitle = cached?.title || "";
+          let videoThumb = cached?.thumbnail || "";
+
+          if (cached) {
+            cachedHits += 1;
+          } else {
+            const params = new URLSearchParams({
+              part: "snippet",
+              type: "video",
+              videoCategoryId: "10",
+              videoEmbeddable: "true",
+              maxResults: "1",
+              q: `${track.title} ${track.artist}`.trim(),
+              key: YOUTUBE_KEY
+            });
+            const ytRes = await fetch(`https://www.googleapis.com/youtube/v3/search?${params}`);
+            const ytData = await ytRes.json();
+            if (!ytRes.ok) {
+              if (ytRes.status === 403) {
+                throw new Error(ytData?.error?.message || "YouTube API quota exceeded.");
+              }
+              continue;
             }
-            continue;
+
+            const item = ytData.items?.[0];
+            videoId = item?.id?.videoId || "";
+            if (!videoId) continue;
+
+            videoTitle = item.snippet.title || `${track.title} - ${track.artist}`;
+            videoThumb =
+              item.snippet.thumbnails?.medium?.url ||
+              item.snippet.thumbnails?.default?.url ||
+              `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
+
+            // Persist resolved match in Supabase so future imports use 0 YouTube quota.
+            if (cacheAvailable && cacheKey) {
+              supabase
+                .from("track_cache")
+                .upsert(
+                  {
+                    cache_key: cacheKey,
+                    video_id: videoId,
+                    title: videoTitle,
+                    thumbnail: videoThumb,
+                    updated_at: new Date().toISOString()
+                  },
+                  { onConflict: "cache_key" }
+                )
+                .then(({ error: upsertError }) => {
+                  if (upsertError) console.error("track_cache upsert error:", upsertError);
+                });
+            }
           }
 
-          const item = ytData.items?.[0];
-          const videoId = item?.id?.videoId;
           if (!videoId || existingIds.has(videoId)) continue;
 
           const { error: insertError } = await supabase.from("queue_items").insert({
             room_id: roomId,
             video_id: videoId,
-            title: item.snippet.title || `${track.title} - ${track.artist}`,
-            thumbnail:
-              item.snippet.thumbnails?.medium?.url ||
-              item.snippet.thumbnails?.default?.url ||
-              `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`,
+            title: videoTitle || `${track.title} - ${track.artist}`,
+            thumbnail: videoThumb || `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`,
             added_by: name || label,
             added_by_user_id: myUserId,
             position: nextPosition
@@ -874,10 +945,11 @@ export default function App() {
       setQuery("");
       setImportHintSource("");
       if (addedCount > 0) {
+        const cacheNote = cachedHits > 0 ? ` · ${cachedHits} cached` : "";
         const extraNote = data.totalFound > MAX_PLAYLIST_IMPORT
-          ? ` (first ${MAX_PLAYLIST_IMPORT} of ${data.totalFound} tracks)`
+          ? ` (first ${MAX_PLAYLIST_IMPORT} of ${data.totalFound})`
           : "";
-        flash(`Imported ${addedCount} songs from ${data.playlistName || label}${extraNote}`);
+        flash(`Imported ${addedCount} songs from ${data.playlistName || label}${cacheNote}${extraNote}`);
       } else {
         setSearchError(`Could not match any new songs from this ${label} playlist.`);
       }
@@ -1179,6 +1251,12 @@ export default function App() {
         else player.unMute?.();
       } catch { }
     }
+  };
+
+  const changeMediaMode = (nextMode) => {
+    setMediaMode(nextMode);
+    try { localStorage.setItem("tuneroom-media-mode", nextMode); } catch { }
+    flash(nextMode === "audio" ? "Switched to lightweight Audio mode" : "Switched to Video mode");
   };
 
   const leaveRoom = async () => {
@@ -1531,70 +1609,99 @@ export default function App() {
 
       <div className="workspace">
         <section className="main-column">
-          <div className="now-playing-head">
-            <div><div className="section-kicker"><span className="live-dot" /> NOW PLAYING</div><h1>{currentTitle}</h1><p>Everyone in this room can control playback and the shared queue.</p></div>
-            <div className="host-chip">{isHost ? <><Crown size={14} /> HOST</> : <><Users size={14} /> MEMBER</>}</div>
+          <div className={mediaMode === "audio" ? "now-playing-head audio-mode" : "now-playing-head"}>
+            <div className="now-playing-top">
+              <div className="section-kicker"><span className="live-dot" /> NOW PLAYING</div>
+              <div className="now-playing-meta">
+                <div className="mode-switch" role="group" aria-label="Player display mode">
+                  <button
+                    type="button"
+                    className={mediaMode === "video" ? "active" : ""}
+                    aria-pressed={mediaMode === "video"}
+                    onClick={() => changeMediaMode("video")}
+                  >
+                    <Tv size={13} />
+                    <span>Video</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={mediaMode === "audio" ? "active" : ""}
+                    aria-pressed={mediaMode === "audio"}
+                    onClick={() => changeMediaMode("audio")}
+                  >
+                    <Headphones size={13} />
+                    <span>Audio</span>
+                  </button>
+                </div>
+                <div className="host-chip">{isHost ? <><Crown size={14} /> HOST</> : <><Users size={14} /> MEMBER</>}</div>
+              </div>
+            </div>
+            {mediaMode === "video" && (
+              <div className="now-playing-title-block">
+                <h1>{currentTitle}</h1>
+                <p>Everyone in this room can control playback and the shared queue.</p>
+              </div>
+            )}
           </div>
-          <div className="player-frame">
+
+          <div className={mediaMode === "audio" ? "player-frame audio-hidden" : "player-frame"}>
             <div ref={playerContainerRef} className="yt-player-slot" />
             {!room?.current_video_id && <div className="player-empty"><div className="empty-disc"><Music2 size={30} /></div><h3>Your room is ready</h3><p>Search for a song or paste a YouTube link. Anyone in the room can start the queue.</p></div>}
             {room?.current_video_id && !playerReady && <div className="player-loading"><Loader2 className="spin" size={24} /><span>Connecting to YouTube player…</span></div>}
           </div>
-          <div className="player-toolbar">
-            <div className="track-state">
-              <span className={isPlaying && !localPaused ? "equalizer active" : "equalizer"}><i /><i /><i /><i /></span>
-              <span>
-                {isPlaying
-                  ? (localPaused
-                      ? "Playing for room · Paused for you"
-                      : muted
-                        ? "Playing for room · Muted for you"
-                        : "Playing for everyone")
-                  : (muted ? "Paused · Muted for you" : "Paused for everyone")}
-              </span>
-              <div className="volume-control">
+
+          {mediaMode === "audio" ? (
+            <AudioPlayerCard
+              videoId={room?.current_video_id || ""}
+              title={currentTitle}
+              isPlaying={isPlaying}
+              localPaused={localPaused}
+              currentTime={currentTime}
+              duration={duration}
+              muted={muted}
+              volume={volume}
+              canSkip={Boolean(queue.length || room?.current_video_id)}
+              playerReady={playerReady}
+              onPlay={() => (localPaused && isPlaying ? resumeLocally() : roomControl("play"))}
+              onPause={() => roomControl("pause")}
+              onNext={() => playNext(room?.current_video_id)}
+              onSeek={(pos) => {
+                setCurrentTime(pos);
+                roomControl("seek", pos);
+              }}
+              onToggleMute={toggleMute}
+              onVolumeChange={handleVolumeChange}
+            />
+          ) : (
+            <div className="player-toolbar">
+              <div className="track-state">
+                <span className={isPlaying && !localPaused ? "equalizer active" : "equalizer"}><i /><i /><i /><i /></span>
+                <span>
+                  {isPlaying
+                    ? (localPaused
+                        ? "Playing for room · Paused for you"
+                        : muted
+                          ? "Playing for room · Muted for you"
+                          : "Playing for everyone")
+                    : (muted ? "Paused · Muted for you" : "Paused for everyone")}
+                </span>
+              </div>
+              <div className="transport">
                 <button
                   type="button"
-                  className={`mute-btn ${muted || volume === 0 ? "muted" : ""}`}
-                  title={muted || volume === 0 ? "Unmute for me" : "Mute for me (room keeps playing)"}
-                  aria-label={muted || volume === 0 ? "Unmute my audio" : "Mute my audio"}
-                  aria-pressed={muted || volume === 0}
-                  onClick={toggleMute}
+                  className={localPaused && isPlaying ? "resume-sync-btn" : ""}
+                  title={localPaused && isPlaying ? "Resume & sync to room" : "Play"}
+                  aria-label={localPaused && isPlaying ? "Resume and sync to live room playback" : "Play for everyone"}
+                  disabled={!room?.current_video_id}
+                  onClick={() => (localPaused && isPlaying ? resumeLocally() : roomControl("play"))}
                 >
-                  {muted || volume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                  <Play size={17} fill="currentColor" />
                 </button>
-                <input
-                  type="range"
-                  className="volume-slider"
-                  min="0"
-                  max="100"
-                  value={muted ? 0 : volume}
-                  aria-label="My volume"
-                  title={`My volume: ${muted ? 0 : volume}%`}
-                  onChange={(e) => handleVolumeChange(e.target.value)}
-                />
+                <button type="button" title="Pause" aria-label="Pause for everyone" disabled={!room?.current_video_id} onClick={() => roomControl("pause")}><Pause size={17} fill="currentColor" /></button>
+                <button type="button" className="next-btn" title="Play next" aria-label="Play next song" disabled={!queue.length && !room?.current_video_id} onClick={() => playNext(room?.current_video_id)}><SkipForward size={17} fill="currentColor" /></button>
               </div>
             </div>
-            <div className="transport">
-              <button
-                type="button"
-                className={localPaused && isPlaying ? "resume-sync-btn" : ""}
-                title={localPaused && isPlaying ? "Resume & sync to room" : "Play"}
-                aria-label={localPaused && isPlaying ? "Resume and sync to live room playback" : "Play for everyone"}
-                disabled={!room?.current_video_id}
-                onClick={() => (localPaused && isPlaying ? resumeLocally() : roomControl("play"))}
-              >
-                <Play size={17} fill="currentColor" />
-              </button>
-              <button type="button" title="Pause" aria-label="Pause for everyone" disabled={!room?.current_video_id} onClick={() => roomControl("pause")}><Pause size={17} fill="currentColor" /></button>
-              <button type="button" className="next-btn" title="Play next" aria-label="Play next song" disabled={!queue.length && !room?.current_video_id} onClick={() => playNext(room?.current_video_id)}><SkipForward size={17} fill="currentColor" /></button>
-            </div>
-          </div>
-          <div className="timeline">
-            <span>{formatTime(currentTime)}</span>
-            <input aria-label="Playback position" type="range" min="0" max={Math.max(1, duration)} value={Math.min(currentTime, duration || 0)} disabled={!duration} onChange={(e) => setCurrentTime(Number(e.target.value))} onMouseUp={(e) => roomControl("seek", Number(e.currentTarget.value))} onTouchEnd={(e) => roomControl("seek", Number(e.currentTarget.value))} />
-            <span>{formatTime(duration)}</span>
-          </div>
+          )}
         </section>
 
         <aside className="side-column">
