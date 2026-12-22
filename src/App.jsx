@@ -39,6 +39,30 @@ const videoIdFromUrl = (value) => {
   } catch { }
   return /^[\w-]{11}$/.test(trimmed) ? trimmed : null;
 };
+const detectPlaylistUrl = (value) => {
+  try {
+    const url = new URL(value.trim());
+    const host = url.hostname.toLowerCase();
+    if (host === "open.spotify.com" && /\/playlist\/[a-zA-Z0-9]+/.test(url.pathname)) return "spotify";
+    if (host === "music.apple.com" && /\/playlist\//i.test(url.pathname)) return "apple_music";
+    if (
+      (host === "music.youtube.com" || host === "www.youtube.com" || host === "youtube.com") &&
+      url.searchParams.get("list")
+    ) {
+      return "youtube_music";
+    }
+  } catch { }
+  return null;
+};
+const playlistIdFromUrl = (value) => {
+  try {
+    return new URL(value.trim()).searchParams.get("list");
+  } catch {
+    return null;
+  }
+};
+const MAX_PLAYLIST_IMPORT = 12;
+const MAX_YT_PLAYLIST_IMPORT = 25;
 const formatTime = (seconds = 0) => {
   const value = Math.max(0, Math.floor(Number(seconds) || 0));
   return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
@@ -60,7 +84,10 @@ export default function App() {
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState("");
   const [addingId, setAddingId] = useState("");
+  const [importStatus, setImportStatus] = useState("");
+  const [importHintSource, setImportHintSource] = useState("");
   const [notice, setNotice] = useState("");
+  const searchInputRef = useRef(null);
   const [draggedId, setDraggedId] = useState("");
   const [chatMessages, setChatMessages] = useState([]);
   const [chatDraft, setChatDraft] = useState("");
@@ -664,10 +691,214 @@ export default function App() {
     return () => window.clearInterval(progressRef.current);
   }, [roomReady, syncPlayerToRoom]);
 
+  const importYouTubePlaylist = async (playlistUrl) => {
+    if (!YOUTUBE_KEY) {
+      setSearchError("Importing a YouTube Music playlist needs a YouTube Data API key.");
+      return;
+    }
+    const listId = playlistIdFromUrl(playlistUrl);
+    if (!listId) {
+      setSearchError("Please paste a valid YouTube Music or YouTube playlist link.");
+      return;
+    }
+
+    setSearching(true);
+    setSearchError("");
+    setImportStatus("Reading YouTube Music playlist…");
+
+    try {
+      const params = new URLSearchParams({
+        part: "snippet",
+        maxResults: String(MAX_YT_PLAYLIST_IMPORT),
+        playlistId: listId,
+        key: YOUTUBE_KEY
+      });
+      const response = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?${params}`);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error?.message || "Could not load this YouTube Music playlist.");
+
+      const items = (data.items || []).filter((item) => {
+        const title = item?.snippet?.title || "";
+        const videoId = item?.snippet?.resourceId?.videoId;
+        return videoId && title !== "Deleted video" && title !== "Private video";
+      });
+
+      if (!items.length) {
+        setSearchError("No playable videos found in this playlist. Make sure it is public or unlisted.");
+        return;
+      }
+
+      const existingIds = new Set([
+        ...queue.map((item) => item.video_id),
+        roomRef.current?.current_video_id
+      ].filter(Boolean));
+      let nextPosition = queue.length ? Math.max(...queue.map((item) => Number(item.position) || 0)) + 1 : 1;
+      let addedCount = 0;
+
+      for (const item of items) {
+        const videoId = item.snippet.resourceId.videoId;
+        if (existingIds.has(videoId)) continue;
+
+        const { error: insertError } = await supabase.from("queue_items").insert({
+          room_id: roomId,
+          video_id: videoId,
+          title: item.snippet.title || `YouTube video (${videoId})`,
+          thumbnail:
+            item.snippet.thumbnails?.medium?.url ||
+            item.snippet.thumbnails?.default?.url ||
+            `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`,
+          added_by: name || "YouTube Music",
+          added_by_user_id: myUserId,
+          position: nextPosition
+        });
+
+        if (!insertError) {
+          existingIds.add(videoId);
+          nextPosition += 1;
+          addedCount += 1;
+          if (!roomRef.current?.current_video_id) {
+            await playNext(null);
+          }
+        }
+      }
+
+      setQuery("");
+      setImportHintSource("");
+      if (addedCount > 0) {
+        flash(`Imported ${addedCount} songs from YouTube Music`);
+      } else {
+        setSearchError("All songs from this playlist are already in the room.");
+      }
+    } catch (error) {
+      setSearchError(error?.message || "Could not import YouTube Music playlist.");
+    } finally {
+      setImportStatus("");
+      setSearching(false);
+    }
+  };
+
+  const importExternalPlaylist = async (playlistUrl, source) => {
+    if (source === "youtube_music") {
+      await importYouTubePlaylist(playlistUrl);
+      return;
+    }
+    const label = source === "spotify" ? "Spotify" : "Apple Music";
+    if (!YOUTUBE_KEY) {
+      setSearchError(`Importing from ${label} needs a YouTube Data API key to match songs on YouTube.`);
+      return;
+    }
+
+    setSearching(true);
+    setSearchError("");
+    setImportStatus(`Reading ${label} playlist…`);
+
+    try {
+      const response = await fetch(`/.netlify/functions/import-playlist?url=${encodeURIComponent(playlistUrl)}`);
+      const contentType = response.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        throw new Error(
+          "Playlist import needs the Netlify Function endpoint (/.netlify/functions/import-playlist). Deploy to Netlify or run with 'netlify dev'."
+        );
+      }
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.error || `Could not import ${label} playlist.`);
+
+      const tracks = (data.tracks || []).slice(0, MAX_PLAYLIST_IMPORT);
+      if (!tracks.length) {
+        setSearchError(`No tracks found in this ${label} playlist.`);
+        return;
+      }
+
+      const existingIds = new Set([
+        ...queue.map((item) => item.video_id),
+        roomRef.current?.current_video_id
+      ].filter(Boolean));
+      let nextPosition = queue.length ? Math.max(...queue.map((item) => Number(item.position) || 0)) + 1 : 1;
+      let addedCount = 0;
+
+      for (let i = 0; i < tracks.length; i += 1) {
+        const track = tracks[i];
+        setImportStatus(`Matching ${i + 1}/${tracks.length}: ${track.title}`);
+
+        try {
+          const params = new URLSearchParams({
+            part: "snippet",
+            type: "video",
+            videoCategoryId: "10",
+            videoEmbeddable: "true",
+            maxResults: "1",
+            q: `${track.title} ${track.artist}`.trim(),
+            key: YOUTUBE_KEY
+          });
+          const ytRes = await fetch(`https://www.googleapis.com/youtube/v3/search?${params}`);
+          const ytData = await ytRes.json();
+          if (!ytRes.ok) {
+            if (ytRes.status === 403) {
+              throw new Error(ytData?.error?.message || "YouTube API quota exceeded.");
+            }
+            continue;
+          }
+
+          const item = ytData.items?.[0];
+          const videoId = item?.id?.videoId;
+          if (!videoId || existingIds.has(videoId)) continue;
+
+          const { error: insertError } = await supabase.from("queue_items").insert({
+            room_id: roomId,
+            video_id: videoId,
+            title: item.snippet.title || `${track.title} - ${track.artist}`,
+            thumbnail:
+              item.snippet.thumbnails?.medium?.url ||
+              item.snippet.thumbnails?.default?.url ||
+              `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`,
+            added_by: name || label,
+            added_by_user_id: myUserId,
+            position: nextPosition
+          });
+
+          if (!insertError) {
+            existingIds.add(videoId);
+            nextPosition += 1;
+            addedCount += 1;
+
+            // Start playback immediately after the first track is queued.
+            if (!roomRef.current?.current_video_id) {
+              await playNext(null);
+            }
+          }
+        } catch (err) {
+          if (/quota/i.test(err?.message || "")) throw err;
+        }
+      }
+
+      setQuery("");
+      setImportHintSource("");
+      if (addedCount > 0) {
+        const extraNote = data.totalFound > MAX_PLAYLIST_IMPORT
+          ? ` (first ${MAX_PLAYLIST_IMPORT} of ${data.totalFound} tracks)`
+          : "";
+        flash(`Imported ${addedCount} songs from ${data.playlistName || label}${extraNote}`);
+      } else {
+        setSearchError(`Could not match any new songs from this ${label} playlist.`);
+      }
+    } catch (error) {
+      setSearchError(error?.message || `Could not import ${label} playlist.`);
+    } finally {
+      setImportStatus("");
+      setSearching(false);
+    }
+  };
+
   const searchYouTube = async (event) => {
     event?.preventDefault();
     const trimmed = query.trim();
     if (!trimmed) return;
+
+    const playlistSource = detectPlaylistUrl(trimmed);
+    if (playlistSource) {
+      await importExternalPlaylist(trimmed, playlistSource);
+      return;
+    }
 
     const directId = videoIdFromUrl(trimmed);
     if (directId) {
@@ -1126,6 +1357,22 @@ export default function App() {
   }
 
   const isDirectLink = Boolean(videoIdFromUrl(query));
+  const playlistSource = detectPlaylistUrl(query);
+  const activeSource = playlistSource || importHintSource;
+  const searchPlaceholder =
+    activeSource === "spotify"
+      ? "Paste a public Spotify playlist link…"
+      : activeSource === "apple_music"
+        ? "Paste a public Apple Music playlist link…"
+        : activeSource === "youtube_music"
+          ? "Paste a YouTube Music playlist link…"
+          : "Search songs or paste a playlist link…";
+
+  const selectImportSource = (source) => {
+    setSearchError("");
+    setImportHintSource((prev) => (prev === source ? "" : source));
+    window.setTimeout(() => searchInputRef.current?.focus(), 0);
+  };
 
   return (
     <main className="app-shell">
@@ -1305,6 +1552,28 @@ export default function App() {
                         : "Playing for everyone")
                   : (muted ? "Paused · Muted for you" : "Paused for everyone")}
               </span>
+              <div className="volume-control">
+                <button
+                  type="button"
+                  className={`mute-btn ${muted || volume === 0 ? "muted" : ""}`}
+                  title={muted || volume === 0 ? "Unmute for me" : "Mute for me (room keeps playing)"}
+                  aria-label={muted || volume === 0 ? "Unmute my audio" : "Mute my audio"}
+                  aria-pressed={muted || volume === 0}
+                  onClick={toggleMute}
+                >
+                  {muted || volume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
+                </button>
+                <input
+                  type="range"
+                  className="volume-slider"
+                  min="0"
+                  max="100"
+                  value={muted ? 0 : volume}
+                  aria-label="My volume"
+                  title={`My volume: ${muted ? 0 : volume}%`}
+                  onChange={(e) => handleVolumeChange(e.target.value)}
+                />
+              </div>
             </div>
             <div className="transport">
               <button
@@ -1318,28 +1587,6 @@ export default function App() {
                 <Play size={17} fill="currentColor" />
               </button>
               <button type="button" title="Pause" aria-label="Pause for everyone" disabled={!room?.current_video_id} onClick={() => roomControl("pause")}><Pause size={17} fill="currentColor" /></button>
-              <div className="volume-control">
-                <button
-                  type="button"
-                  className={`mute-btn ${muted || volume === 0 ? "muted" : ""}`}
-                  title={muted || volume === 0 ? "Unmute for me" : "Mute for me (room keeps playing)"}
-                  aria-label={muted || volume === 0 ? "Unmute my audio" : "Mute my audio"}
-                  aria-pressed={muted || volume === 0}
-                  onClick={toggleMute}
-                >
-                  {muted || volume === 0 ? <VolumeX size={17} /> : <Volume2 size={17} />}
-                </button>
-                <input
-                  type="range"
-                  className="volume-slider"
-                  min="0"
-                  max="100"
-                  value={muted ? 0 : volume}
-                  aria-label="My volume"
-                  title={`My volume: ${muted ? 0 : volume}%`}
-                  onChange={(e) => handleVolumeChange(e.target.value)}
-                />
-              </div>
               <button type="button" className="next-btn" title="Play next" aria-label="Play next song" disabled={!queue.length && !room?.current_video_id} onClick={() => playNext(room?.current_video_id)}><SkipForward size={17} fill="currentColor" /></button>
             </div>
           </div>
@@ -1362,12 +1609,78 @@ export default function App() {
                 <Youtube size={16} /> YouTube
               </span>
             </div>
-            <form className="search-form" onSubmit={searchYouTube}>
-              <Search size={17} /><input aria-label="Search YouTube or paste a YouTube link" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search songs or paste a YouTube link..." />
-              <button type="submit" disabled={searching} aria-label={isDirectLink ? "Add YouTube link to queue" : "Search YouTube"}>
-                {searching ? <Loader2 className="spin" size={16} /> : isDirectLink ? <><Plus size={15} /> Add</> : "Search"}
+            <form className={`search-form ${activeSource ? `mode-${activeSource}` : ""}`} onSubmit={searchYouTube}>
+              <Search size={17} />
+              <input
+                ref={searchInputRef}
+                aria-label="Search YouTube, or paste a YouTube, YouTube Music, Spotify, or Apple Music link"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={searchPlaceholder}
+              />
+              <button
+                type="submit"
+                disabled={searching}
+                aria-label={playlistSource ? "Import playlist to queue" : isDirectLink ? "Add YouTube link to queue" : "Search YouTube"}
+              >
+                {searching
+                  ? <Loader2 className="spin" size={16} />
+                  : playlistSource
+                    ? <><Plus size={15} /> Import</>
+                    : isDirectLink
+                      ? <><Plus size={15} /> Add</>
+                      : "Search"}
               </button>
             </form>
+            <div className="source-pills" role="group" aria-label="Import a playlist">
+              <span className="source-pills-label">Import playlist</span>
+              <button
+                type="button"
+                className={`source-pill spotify ${activeSource === "spotify" ? "active" : ""}`}
+                aria-pressed={activeSource === "spotify"}
+                onClick={() => selectImportSource("spotify")}
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+                  <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4.59 14.42a.62.62 0 0 1-.86.21c-2.36-1.44-5.33-1.77-8.83-.97a.62.62 0 1 1-.28-1.22c3.83-.87 7.11-.5 9.76 1.12.29.18.39.57.21.86zm1.22-2.72a.78.78 0 0 1-1.07.26c-2.7-1.66-6.82-2.14-10.01-1.17a.78.78 0 1 1-.45-1.5c3.65-1.11 8.19-.57 11.27 1.33.37.23.48.71.26 1.08zm.11-2.83C14.68 8.95 9.33 8.77 6.24 9.71a.94.94 0 1 1-.54-1.79c3.55-1.08 9.45-.87 13.17 1.34a.94.94 0 0 1-.95 1.61z" />
+                </svg>
+                <span>Spotify</span>
+              </button>
+              <button
+                type="button"
+                className={`source-pill apple ${activeSource === "apple_music" ? "active" : ""}`}
+                aria-pressed={activeSource === "apple_music"}
+                onClick={() => selectImportSource("apple_music")}
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+                  <path d="M16.4 3.2v10.22a3.34 3.34 0 1 1-1.5-2.79V6.82l-6.6 1.54v7.06a3.34 3.34 0 1 1-1.5-2.79V7.16c0-.68.46-1.27 1.12-1.43l7.32-1.72a1 1 0 0 1 1.16.99z" />
+                </svg>
+                <span>Apple Music</span>
+              </button>
+              <button
+                type="button"
+                className={`source-pill ytm ${activeSource === "youtube_music" ? "active" : ""}`}
+                aria-pressed={activeSource === "youtube_music"}
+                onClick={() => selectImportSource("youtube_music")}
+              >
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9.5" fill="currentColor" opacity="0.18" />
+                  <circle cx="12" cy="12" r="9.5" stroke="currentColor" strokeWidth="1.8" />
+                  <circle cx="12" cy="12" r="5.5" stroke="currentColor" strokeWidth="1.4" />
+                  <polygon points="10.6,9.5 14.8,12 10.6,14.5" fill="currentColor" />
+                </svg>
+                <span>YT Music</span>
+              </button>
+            </div>
+            {importHintSource && !playlistSource && (
+              <p className="source-hint">
+                {importHintSource === "spotify"
+                  ? "Paste a public open.spotify.com/playlist/… link above and click Import."
+                  : importHintSource === "apple_music"
+                    ? "Paste a public music.apple.com/…/playlist/… link above and click Import."
+                    : "Paste a public music.youtube.com/playlist?list=… link above and click Import."}
+              </p>
+            )}
+            {importStatus && <p className="search-message">{importStatus}</p>}
             {searchError && <p className="search-message">{searchError}</p>}
             {results.length > 0 && (
               <>
